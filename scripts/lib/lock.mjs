@@ -8,6 +8,21 @@ const BASE_DELAY_MS = 5;
 const MAX_DELAY_MS = 250;
 const STALE_AFTER_MS = 60_000;
 
+// On Windows, another process creating or deleting the lock file can surface as
+// EPERM, EACCES or EBUSY instead of EEXIST. They all mean the lock is being
+// contended, so they share the back-off-and-retry treatment.
+const ACQUIRE_CONTENTION = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
+const RELEASE_CONTENTION = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+const defaultFs = { openSync, closeSync, writeSync, unlinkSync };
+
+function backoff(attempt) {
+  const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(attempt, 6));
+  // Jitter the backoff so concurrent waiters do not retry in lockstep and
+  // collide again on every wake-up.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay * (0.5 + Math.random()));
+}
+
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   try { process.kill(pid, 0); return true; }
@@ -50,28 +65,39 @@ export function breakAbandonedLock(path) {
   try { unlinkSync(path); return true; } catch { return false; }
 }
 
-export function withLock(path, action) {
+// A failed unlink leaves the lock file behind carrying this process's pid, so
+// every later waiter times out against a lock that looks live. Retry the same
+// Windows contention errors here; release problems still never mask the action.
+function releaseLock(path, fs) {
+  for (let attempt = 0; ; attempt++) {
+    try { fs.unlinkSync(path); return; }
+    catch (error) {
+      if (!RELEASE_CONTENTION.has(error.code) || attempt >= MAX_ATTEMPTS) return;
+      backoff(attempt);
+    }
+  }
+}
+
+export function withLock(path, action, fs) {
+  const io = fs ?? defaultFs;
   for (let attempt = 0; ; attempt++) {
     let fd;
     try {
-      fd = openSync(path, 'wx');
+      fd = io.openSync(path, 'wx');
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if (!ACQUIRE_CONTENTION.has(error.code)) throw error;
       if (attempt >= MAX_ATTEMPTS) throw new Error(`timed out waiting for the lock ${path}`);
       // Jitter the backoff so concurrent waiters do not retry in lockstep and
       // collide again on every wake-up.
-      if (!breakAbandonedLock(path)) {
-        const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(attempt, 6));
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay * (0.5 + Math.random()));
-      }
+      if (!breakAbandonedLock(path)) backoff(attempt);
       continue;
     }
     try {
-      writeSync(fd, String(process.pid));
+      io.writeSync(fd, String(process.pid));
       return action();
     } finally {
-      try { closeSync(fd); } catch {}
-      try { unlinkSync(path); } catch {}
+      try { io.closeSync(fd); } catch {}
+      releaseLock(path, io);
     }
   }
 }

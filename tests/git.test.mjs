@@ -57,6 +57,18 @@ test('detectDefaultBranch falls back to config or main', () => {
   assert.ok(branch === 'main' || branch === 'master');
 });
 
+test('detectDefaultBranch returns the existing local master when no remote or init.defaultBranch is set', () => {
+  const dir = setupRepo();
+  runCommand('git', ['branch', '-M', 'master'], { cwd: dir });
+  // An empty global config hides the user's init.defaultBranch; detectDefaultBranch's git calls inherit process.env.
+  const empty = join(dir, 'empty-gitconfig');
+  writeFileSync(empty, '');
+  const saved = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: empty, GIT_CONFIG_NOSYSTEM: '1' });
+  try { assert.equal(detectDefaultBranch(dir), 'master'); }
+  finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+});
+
 test('getWorkingTreeState distinguishes staged/unstaged/untracked', () => {
   const dir = setupRepo();
   write(dir, 'b.txt', 'world staged\n');

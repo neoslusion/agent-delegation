@@ -1,7 +1,7 @@
 import { statSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve, join } from 'node:path';
 import { runCommand } from './process.mjs';
-import { parseArgs } from './args.mjs';
+import { parseArgs, rejectUnsupported } from './args.mjs';
 import { loadDelegationConfig, resolveRoute } from './delegation-config.mjs';
 import { executorCapabilities } from './executors/capabilities.mjs';
 import { findAntigravityRuntime } from './antigravity-runtime.mjs';
@@ -75,6 +75,50 @@ export async function probeAcpProtocol(binary, { cwd, env, timeoutMs = 10000 } =
   } finally { rpc.close(); }
 }
 
+// Script binaries (test fixtures, npm shims) run under this Node; spawnSync without a shell cannot start them.
+const runCli = (binary, args, options) => /\.(mjs|cjs|js)$/i.test(binary) ? runCommand(process.execPath, [binary, ...args], options) : runCommand(binary, args, options);
+const failure = (result, timeoutMs) => result.error?.code === 'ETIMEDOUT' ? `timed out after ${timeoutMs}ms`
+  : result.stderr.trim().slice(0, 256) || result.error?.message || `exit ${result.code}`;
+
+// `opencode models` prints one provider/model ID per line from the local catalog without an inference turn.
+// `opencode api model.list` adds each model's variants (reasoning levels) as `{ id }` objects; their ids are
+// exactly the values the executor accepts after `#` (`--model provider/model#variant`).
+export async function probeOpencodeCatalog(binary, { cwd, env, timeoutMs = 10000 } = {}) {
+  const version = runCli(binary, ['--version'], { cwd, env, timeoutMs });
+  if (version.code !== 0) throw new Error(`CLI version probe failed (${failure(version, timeoutMs)}); check the installed runtime.`);
+  const result = runCli(binary, ['models'], { cwd, env, timeoutMs });
+  if (result.code !== 0) throw new Error(`opencode models failed: ${failure(result, timeoutMs)}${result.error?.code === 'ETIMEDOUT' ? ' (a cold catalog refresh can be slow; retry or raise --timeout-ms)' : ''}`);
+  const models = result.stdout.split(/\r?\n/).map(line => line.trim()).filter(line => /^[\w.-]+\/\S+$/.test(line)).map(id => ({ id, name: id, efforts: [] }));
+  if (!models.length) throw new Error('opencode models returned no model IDs');
+
+  // Read reasoning efforts from the service's model catalog. This is best-effort: a missing service,
+  // a failed call or a short timeout must not fail the whole probe, so keep the ids with empty efforts.
+  const variantsResult = runCli(binary, ['api', 'model.list'], { cwd, env, timeoutMs: Math.min(timeoutMs, 10000) });
+  let effortsHint = '';
+  if (variantsResult.code !== 0 || variantsResult.error) {
+    effortsHint = `Reasoning efforts could not be read from \`opencode api model.list\` (${failure(variantsResult, timeoutMs)}).`;
+  } else {
+    let catalog;
+    try { catalog = JSON.parse(variantsResult.stdout); } catch { /* malformed output is handled below */ }
+    if (!Array.isArray(catalog?.data)) {
+      effortsHint = 'Reasoning efforts could not be read from `opencode api model.list` (unexpected response).';
+    } else {
+      const effortsById = new Map();
+      for (const model of catalog.data) {
+        const id = `${model.providerID}/${model.modelID ?? model.id}`;
+        const efforts = Array.isArray(model.variants)
+          ? model.variants.map(variant => (typeof variant === 'string' ? variant : variant?.id))
+            .filter(value => typeof value === 'string' && value.length > 0)
+          : [];
+        effortsById.set(id, efforts);
+      }
+      for (const model of models) if (effortsById.has(model.id)) model.efforts = effortsById.get(model.id);
+    }
+  }
+  return { version: version.stdout.trim().slice(0, 256), protocolVerified: true, models, catalogSource: 'opencode-models', modelAccessVerified: false,
+    hint: `Model catalog listed. Authentication and account access are verified only by a completed task.${effortsHint ? ` ${effortsHint}` : ''}` };
+}
+
 export async function providerReadiness(executor, integration, { cwd, env = process.env, probe = false, timeoutMs, probes = {} } = {}) {
   // The official Antigravity ACP server takes about 30 seconds to answer initialize on Windows, even when warm.
   timeoutMs ??= integration === 'acp' ? 60000 : 10000;
@@ -91,11 +135,11 @@ export async function providerReadiness(executor, integration, { cwd, env = proc
   if (!report.available) return { ...report, hint: integration === 'acp' ? 'Run acp-setup --check, then acp-setup --install if missing.' : `Install ${executor} or set ${executor.toUpperCase()}_BINARY.` };
   if (!probe) return { ...report, hint: 'Executable found; use providers --probe to check the supported interface. Model access is verified only by a completed task.' };
   try {
-    const inspect = probes[executor] ?? (executor === 'codex' ? probeCodexCatalog : executor === 'claude' ? probeClaudeCatalog : integration === 'acp' ? probeAcpProtocol : null);
+    const inspect = probes[executor] ?? (executor === 'codex' ? probeCodexCatalog : executor === 'claude' ? probeClaudeCatalog : executor === 'opencode' ? probeOpencodeCatalog : integration === 'acp' ? probeAcpProtocol : null);
     if (inspect) Object.assign(report, await inspect(binary, { cwd, env, timeoutMs }));
     else {
-      const result = runCommand(/\.(mjs|cjs|js)$/i.test(binary) ? process.execPath : binary, /\.(mjs|cjs|js)$/i.test(binary) ? [binary, '--version'] : ['--version'], { cwd, env, timeoutMs });
-      if (result.code !== 0) throw new Error('CLI version probe failed; check the installed runtime.');
+      const result = runCli(binary, ['--version'], { cwd, env, timeoutMs });
+      if (result.code !== 0) throw new Error(`CLI version probe failed (${failure(result, timeoutMs)}); check the installed runtime.`);
       report.version = result.stdout.trim().slice(0, 256);
       report.hint = 'CLI starts; authentication and model discovery require its supported interface.';
     }
@@ -107,11 +151,11 @@ export async function runProviderReadiness(argv, context = {}) {
   const out = context.out ?? process.stdout, err = context.err ?? process.stderr, env = context.env ?? process.env;
   try {
     const { opts, positionals } = parseArgs(argv, { extraBool: ['probe'], extraValue: ['host'] });
-    for (const key of Object.keys(opts)) if (!['cwd', 'config', 'host', 'role', 'executor', 'integration', 'probe', 'timeout-ms', 'json'].includes(key)) throw new Error(`--${key} is not supported by providers`);
+    rejectUnsupported(opts, ['cwd', 'config', 'host', 'role', 'executor', 'integration', 'model', 'effort', 'probe', 'timeout-ms', 'json'], 'providers');
     if (positionals.length) throw new Error('providers takes no positional arguments');
     if (env.AGENT_DELEGATION_WORKER === '1' && opts.probe) throw new Error('A delegated worker cannot start provider probes');
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
-    const config = loadDelegationConfig(cwd, opts.config);
+    const config = loadDelegationConfig(cwd, opts.config, env);
     const timeoutMs = opts['timeout-ms'] === undefined ? undefined : Number(opts['timeout-ms']);
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)) throw new Error('Probe timeout must be an integer from 1 to 60000ms');
     const routes = opts.role || opts.executor ? [{ name: opts.role ?? opts.executor, ...resolveRoute(config, opts) }]

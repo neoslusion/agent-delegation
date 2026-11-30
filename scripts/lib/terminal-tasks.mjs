@@ -1,8 +1,8 @@
 import { resolve } from 'node:path';
-import { parseArgs } from './args.mjs';
+import { parseArgs, rejectUnsupported } from './args.mjs';
 import { taskRoot, taskSession } from './task-api.mjs';
 import { readTaskEvents } from './task-events.mjs';
-import { visibleTasks, selectTask, waitForTask, waitForWake, renderTaskList, renderTaskSnapshot } from './task-view.mjs';
+import { visibleTasks, selectTask, waitForTask, waitForWake, waitForWakeAll, renderTaskList, renderTaskSnapshot, briefTask, renderBrief } from './task-view.mjs';
 
 export function waitBudget(value, fallback = 60000) {
   const number = value === undefined ? fallback : Number(value);
@@ -13,20 +13,33 @@ export function waitBudget(value, fallback = 60000) {
 export async function runTerminalTasks(command, argv, context = {}) {
   const out = context.out ?? process.stdout, err = context.err ?? process.stderr, env = context.env ?? process.env;
   try {
-    const { opts, positionals } = parseArgs(argv, { extraBool: command === 'wait' ? ['wake'] : [] });
-    const allowed = ['cwd', 'session-id', 'json', ...(command === 'tasks' ? ['all'] : ['timeout-ms']), ...(command === 'watch' ? ['after'] : []), ...(command === 'wait' ? ['wake'] : [])];
-    for (const key of Object.keys(opts)) if (!allowed.includes(key)) throw new Error(`--${key} is not supported by ${command}`);
-    if (positionals.length > 1 || (command === 'wait' && !positionals.length)) throw new Error(`${command} ${command === 'wait' ? 'requires one' : 'accepts at most one'} task ID`);
+    const { opts, positionals } = parseArgs(argv, { extraBool: command === 'wait' ? ['wake', 'any'] : command === 'tasks' ? ['brief'] : [] });
+    const allowed = ['cwd', 'session-id', 'json', ...(command === 'tasks' ? ['all', 'brief'] : ['timeout-ms']), ...(command === 'watch' ? ['after'] : []), ...(command === 'wait' ? ['wake', 'any'] : [])];
+    rejectUnsupported(opts, allowed, command);
+    if (command === 'wait' && !positionals.length) throw new Error('wait requires a task ID');
+    if (command === 'wait' && (positionals.length > 1 || opts.any) && !opts.wake) throw new Error('waiting on several tasks (or --any) requires --wake');
+    if (command !== 'wait' && positionals.length > 1) throw new Error(`${command} accepts at most one task ID`);
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
     const root = taskRoot(cwd, env), sessionId = opts['session-id'] ?? taskSession(env);
     const records = visibleTasks(root, sessionId, opts.all === true);
     if (command === 'tasks') {
+      if (opts.brief && !positionals.length) throw new Error('--brief requires a task ID');
+      if (opts.brief) {
+        const brief = briefTask(selectTask(root, records, positionals[0]), cwd);
+        out.write((opts.json ? JSON.stringify(brief) : renderBrief(brief)) + '\n');
+        return 0;
+      }
       const snapshot = positionals.length ? selectTask(root, records, positionals[0]) : { tasks: records.map(task => selectTask(root, records, task.id)), count: records.length, sessionId };
       out.write((opts.json ? JSON.stringify(snapshot) : positionals.length ? renderTaskSnapshot(snapshot) : renderTaskList(root, records)) + '\n');
       return 0;
     }
     if (command === 'wait') {
       if (opts.wake && opts['timeout-ms'] !== undefined) throw new Error('--wake waits without a budget; omit --timeout-ms');
+      if (positionals.length > 1 || opts.any) {
+        const batch = await waitForWakeAll(root, sessionId, positionals, { any: opts.any === true });
+        out.write((opts.json ? JSON.stringify(batch) : batch.tasks.map(task => `${task.taskId}  ${task.status}${task.attentionRequired ? ' [attention]' : ''}${task.workerExited ? ' [worker lost]' : ''}${task.error ? `  ${task.error}` : ''}`).join('\n')) + '\n');
+        return batch.allReady && batch.tasks.every(task => task.status === 'completed') ? 0 : 1;
+      }
       const snapshot = opts.wake ? await waitForWake(root, sessionId, positionals[0]) : await waitForTask(root, sessionId, positionals[0], { timeoutMs: waitBudget(opts['timeout-ms']) });
       out.write((opts.json ? JSON.stringify(snapshot) : renderTaskSnapshot(snapshot)) + '\n');
       return snapshot.waitTimedOut || snapshot.status === 'completed' ? 0 : 1;

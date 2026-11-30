@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { parseArgs } from './args.mjs';
+import { parseArgs, rejectUnsupported } from './args.mjs';
 import { loadDelegationConfig, resolveRoute } from './delegation-config.mjs';
-import { createJobRecord, createJobLogFile } from './tracked-jobs.mjs';
+import { createJobRecord, createJobLogFile, DEFAULT_CHECK_TIMEOUT_MS } from './tracked-jobs.mjs';
 import { get } from './executors/registry.mjs';
 import { requireCapabilities } from './executors/capabilities.mjs';
 import { generateJobId, isoNow, readJobFile, upsertJob, mutateJob } from './state.mjs';
@@ -17,8 +17,10 @@ import { waitBudget } from './terminal-tasks.mjs';
 import { advisorExecution } from './advisor.mjs';
 
 const WORKER = resolve(import.meta.dirname, '../task-worker.mjs');
-const ROUTE_FIELDS = ['role', 'executor', 'integration', 'model', 'effort', 'agent', 'advisor', 'timeout-ms', 'instructions', 'readOnly', 'purpose'];
-const TURN_FIELDS = ['role', 'executor', 'integration', 'model', 'effort', 'agent', 'advisor', 'timeout-ms'];
+const ROUTE_FIELDS = ['role', 'executor', 'integration', 'model', 'fallbackModels', 'effort', 'agent', 'advisor', 'startup', 'timeout-ms', 'instructions', 'readOnly', 'purpose'];
+const TURN_FIELDS = ['role', 'executor', 'integration', 'model', 'effort', 'agent', 'advisor', 'startup', 'timeout-ms'];
+// `fallbackModels` is deliberately not a TURN_FIELD: a follow-up resumes the model that ran, with no chain.
+export const READ_ONLY_NOTICE = 'Read-only run: the worker can inspect but not edit files. For implementation work pass --approve-all (MCP: approveAll: true).';
 const EMPTY_PAYLOAD = { acceptanceCriteria: [], decisions: [], ownership: {}, evidence: [], blockers: [] };
 
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -114,7 +116,7 @@ function startWorker({ root, record, cwd, env, sessionId }) {
   }
 }
 
-function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext }) {
+function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs }) {
   return withArtifactLock(join(root, 'dispatch', id), () => {
     const existing = readJobFile(root, id);
     if (existing) {
@@ -139,14 +141,19 @@ function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, e
         id,
         role: route.role ?? null,
         model: route.model ?? null,
+        // Shown on failure so the orchestrator can choose to redispatch; never applied automatically.
+        fallback: route.fallback ?? null,
         integration: route.integration,
         capabilities: adapter.capabilities,
         jobClass: route.readOnly ? 'review' : 'task',
-        write: !route.readOnly,
+        // Without explicit approval the executor runs read-only (e.g. OpenCode's plan agent).
+        write: !route.readOnly && execution['approve-all'] === true,
         context: contextReference(snapshot),
         previousTaskId: previous?.id ?? null,
         requestId: opts['request-id'] ?? null,
         dispatchFingerprint: identity,
+        checks,
+        checkTimeoutMs,
         execution,
       },
     });
@@ -159,9 +166,9 @@ export async function runDispatch(command, argv, context = {}) {
   const out = context.out ?? process.stdout, err = context.err ?? process.stderr, env = context.env ?? process.env;
   try {
     if (env.AGENT_DELEGATION_WORKER === '1') throw new Error('A delegated worker cannot launch another task');
-    const { opts, positionals } = parseArgs(argv);
-    const allowed = ['cwd', 'config', 'session-id', 'role', 'executor', 'integration', 'model', 'effort', 'agent', 'timeout-ms', 'prompt-file', 'context-id', 'context-revision', 'approve-all', 'json-schema', 'request-id', 'json', 'wait', 'wait-timeout-ms', 'fresh'];
-    for (const key of Object.keys(opts)) if (!allowed.includes(key)) throw new Error(`--${key} is not supported by ${command}`);
+    const { opts, positionals } = parseArgs(argv, { extraValue: ['check', 'check-timeout-ms'], repeatable: ['check'] });
+    const allowed = ['cwd', 'config', 'session-id', 'role', 'executor', 'integration', 'model', 'effort', 'agent', 'timeout-ms', 'prompt-file', 'context-id', 'context-revision', 'approve-all', 'json-schema', 'request-id', 'json', 'wait', 'wait-timeout-ms', 'fresh', 'check', 'check-timeout-ms'];
+    rejectUnsupported(opts, allowed, command);
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
     const root = taskRoot(cwd, env), sessionId = opts['session-id'] ?? taskSession(env);
     if (!sessionId) throw new Error('Delegation requires a parent session ID (AGENT_SESSION_ID or --session-id)');
@@ -178,7 +185,15 @@ export async function runDispatch(command, argv, context = {}) {
     if (opts['request-id'] !== undefined && (opts['request-id'].length < 1 || opts['request-id'].length > 128)) throw new Error('--request-id requires 1–128 characters');
     if (opts['context-revision'] && !opts['context-id']) throw new Error('--context-revision requires --context-id');
     if (opts['wait-timeout-ms'] !== undefined && !opts.wait) throw new Error('--wait-timeout-ms requires --wait');
-    const config = loadDelegationConfig(cwd, opts.config);
+    // A follow-up inherits the previous task's checks unless this round supplies new ones.
+    const checks = opts.check === undefined ? (previous?.checks ?? []) : opts.check.map(String);
+    if (checks.length > 8) throw new Error('At most 8 --check commands are allowed');
+    if (checks.some(check => !check.trim() || check.length > 500)) throw new Error('--check requires 1–500 characters');
+    const checkTimeoutMs = opts['check-timeout-ms'] === undefined
+      ? (previous?.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS)
+      : Number(opts['check-timeout-ms']);
+    if (!Number.isSafeInteger(checkTimeoutMs) || checkTimeoutMs <= 0) throw new Error('--check-timeout-ms requires a positive integer');
+    const config = loadDelegationConfig(cwd, opts.config, env);
     const route = dispatchRoute(config, opts, previous);
     if (route.transport === 'native') throw new Error(`Role ${route.role} uses native ${route.executor} agent ${route.nativeAgent}; dispatch through the host or explicitly pass --executor ${route.executor}`);
     const adapter = get(route.executor, route.integration);
@@ -195,7 +210,7 @@ export async function runDispatch(command, argv, context = {}) {
       if (!snapshot || (previous && !sameSession && !opts['context-id'])) snapshot = buildContext(root, previous, prompt, snapshot);
       return snapshot;
     };
-    const publish = () => publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext });
+    const publish = () => publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs });
     const published = sameSession
       ? withArtifactLock(join(root, 'conversations', fingerprint([route.executor, route.integration, previous.conversationId])), publish)
       : publish();
@@ -215,8 +230,10 @@ export async function runDispatch(command, argv, context = {}) {
       out.write((opts.json ? JSON.stringify({ ...result, created }) : renderTaskSnapshot(result)) + '\n');
       return result.waitTimedOut || result.status === 'completed' ? 0 : 1;
     }
-    const receipt = { taskId: id, status: job.status, created, executor: job.executor, integration: job.integration, role: job.role, context: job.context, previousTaskId: job.previousTaskId };
-    out.write(opts.json ? JSON.stringify(receipt) + '\n' : `${created ? 'Delegated' : 'Existing task'} ${id} to ${job.role ?? job.executor} (${job.executor}/${job.integration}).\nUse tasks ${id}, wait ${id}, or watch ${id} with this parent session.\n`);
+    // A writable role without approval silently runs read-only and still "completes"; say so up front.
+    const notice = job.jobClass === 'task' && !job.write ? READ_ONLY_NOTICE : undefined;
+    const receipt = { taskId: id, status: job.status, created, executor: job.executor, integration: job.integration, role: job.role, write: job.write === true, ...(notice ? { notice } : {}), context: job.context, previousTaskId: job.previousTaskId };
+    out.write(opts.json ? JSON.stringify(receipt) + '\n' : `${created ? 'Delegated' : 'Existing task'} ${id} to ${job.role ?? job.executor} (${job.executor}/${job.integration}).\n${notice ? `${notice}\n` : ''}Use tasks ${id}, wait ${id}, or watch ${id} with this parent session.\n`);
     return 0;
   } catch (error) {
     err.write(`error: ${error.message}\n`);

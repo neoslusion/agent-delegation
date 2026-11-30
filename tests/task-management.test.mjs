@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { runMain } from '../scripts/agent-runner.mjs';
 import { taskRoot } from '../scripts/lib/task-api.mjs';
 import { upsertJob, readJobFile } from '../scripts/lib/state.mjs';
-import { createJobRecord } from '../scripts/lib/tracked-jobs.mjs';
+import { createJobRecord, runTrackedJob } from '../scripts/lib/tracked-jobs.mjs';
 import { createSupervisorRecord, saveSupervisor, readSupervisor } from '../scripts/lib/supervisor-state.mjs';
 import { readTaskEvents } from '../scripts/lib/task-events.mjs';
 import { diagnoseTask, processState } from '../scripts/lib/task-doctor.mjs';
@@ -30,6 +30,11 @@ function job(c, id, extra = {}) {
   const record = createJobRecord({ executor: 'codex', kind: 'task', request: 'continue work', sessionId: 'parent', workspaceRoot: c.cwd,
     overrides: { id, status: 'running', pid: 12345, workerPid: 12346, ...extra } });
   upsertJob(c.root, record); return record;
+}
+// A child Node inheriting NODE_TEST_CONTEXT reports to this test runner instead of printing; the runner strips it.
+const nodeCheck = body => `"${process.execPath}" -e "${body}"`;
+function checkedJob(c, id, checks, extra = {}) {
+  return job(c, id, { status: 'queued', pid: null, workerPid: null, checks, ...extra });
 }
 
 test('doctor never infers death from age, unknown permissions or a missing owner identity', () => {
@@ -210,4 +215,146 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Fixtur
     assert.ok(readFileSync(report.parent.transcript, 'utf8').includes('Fixture complete'));
     if (tamper) assert.equal(report.checksIntact, false);
   }
+});
+
+test('runner names unsupported flags and answers --help, -h and no command with usage', async () => {
+  const c = fixture();
+  const bad = await command(c, ['delegate', '--bogus', 'x', '--json']);
+  assert.equal(bad.code, 1); assert.match(bad.error, /--bogus is not supported by delegate/); assert.doesNotMatch(bad.error, /--unknown/);
+  assert.match((await command(c, ['doctor', '--nope'])).error, /--nope is not supported by doctor/);
+  for (const args of [[], ['--help'], ['-h'], ['delegate', '--help']]) {
+    const help = await command(c, args);
+    assert.equal(help.code, 0, args.join(' ')); assert.match(help.output, /^Agent Delegation:/);
+  }
+  // After `--`, --help is assignment text, not a usage request.
+  assert.doesNotMatch((await command(c, ['delegate', '--executor', 'nosuch', '--', '--help'])).output, /^Agent Delegation:/);
+});
+
+test('doctor text output says when no tasks are visible instead of printing a blank line', async () => {
+  const empty = await command(fixture(), ['doctor']);
+  assert.equal(empty.code, 0); assert.match(empty.output, /No tasks visible for this session/);
+});
+
+test('OpenCode probe lists its model catalog so a misspelled model is reported, and explains failures', async () => {
+  const c = fixture(), fake = join(c.cwd, 'fake-opencode.mjs');
+  writeFileSync(fake, [
+    'const a = process.argv[2];',
+    "if (a === '--version') console.log('opencode v9.9.9');",
+    "else if (a === 'models') { if (process.env.FAKE_MODELS_FAIL) { console.error('catalog offline'); process.exit(2); } console.log('opencode/hy4-flash-free'); console.log('opencode-go/glm-5.3-flash'); }",
+    'else process.exit(1);',
+  ].join('\n'));
+  // A child Node inheriting NODE_TEST_CONTEXT reports to this test runner instead of printing.
+  const env = { ...c.env, OPENCODE_BINARY: fake, NODE_TEST_CONTEXT: undefined };
+  const listed = await command({ ...c, env }, ['providers', '--executor', 'opencode', '--model', 'opencode/hy4-flash-free', '--probe', '--json']);
+  assert.equal(listed.code, 0, listed.output);
+  const report = listed.json();
+  assert.equal(report.providers[0].catalogSource, 'opencode-models'); assert.equal(report.providers[0].modelAccessVerified, false);
+  assert.equal(report.roles[0].modelListed, true);
+  const typo = await command({ ...c, env }, ['providers', '--executor', 'opencode', '--model', 'opencode/hy4-flash', '--probe', '--json']);
+  assert.equal(typo.code, 1); assert.equal(typo.json().roles[0].modelListed, false);
+  const failed = await command({ ...c, env: { ...env, FAKE_MODELS_FAIL: '1' } }, ['providers', '--executor', 'opencode', '--probe', '--json']);
+  assert.equal(failed.code, 1); assert.match(failed.json().providers[0].error, /opencode models failed: catalog offline/);
+});
+
+test('runner checks: a passing check leaves the task completed and records the exit code', async () => {
+  const c = fixture();
+  const job = checkedJob(c, 'check-pass', [nodeCheck('process.exit(0)')]);
+  const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status: 'completed', response: 'done' }) });
+  assert.equal(final.status, 'completed');
+  assert.equal(final.checkResults.length, 1);
+  assert.equal(final.checkResults[0].exitCode, 0);
+  assert.equal(final.checkResults[0].timedOut, false);
+  assert.equal(typeof final.checkResults[0].durationMs, 'number');
+  assert.equal(typeof final.checkResults[0].tail, 'string');
+  assert.ok(readTaskEvents(c.root, job.id).some(event => event.type === 'task.checking'));
+});
+
+test('runner checks: a failing check fails the task but keeps the worker response', async () => {
+  const c = fixture();
+  const command = nodeCheck("console.log('boom'); process.exit(3)");
+  const job = checkedJob(c, 'check-fail', [command]);
+  const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status: 'completed', response: 'worker said done', changedFiles: ['a.mjs'] }) });
+  assert.equal(final.status, 'failed');
+  assert.match(final.errorMessage, /check failed/);
+  assert.match(final.errorMessage, /exit 3/);
+  assert.match(final.checkResults[0].tail, /boom/);
+  assert.equal(final.result.response, 'worker said done');
+  assert.deepEqual(final.result.changedFiles, ['a.mjs']);
+});
+
+test('runner checks: failures capture a failing test name outside the 40-line tail', async () => {
+  const c = fixture();
+  const body = "console.log('\\u2716 some test name'); for (let i = 0; i < 60; i++) console.log('stack trace ' + i); process.exit(1)";
+  const job = checkedJob(c, 'check-failures', [nodeCheck(body)]);
+  const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status: 'completed', response: 'done' }) });
+  assert.equal(final.status, 'failed');
+  const failures = final.checkResults[0].failures;
+  assert.ok(failures.includes('✖ some test name'), JSON.stringify(failures));
+  assert.ok(failures.length <= 20);
+  assert.doesNotMatch(final.checkResults[0].tail, /some test name/, 'the marker sits outside the tail');
+});
+
+test('runner checks: every check runs in order even after an earlier failure', async () => {
+  const c = fixture();
+  const checks = [nodeCheck('process.exit(0)'), nodeCheck("console.log('boom'); process.exit(3)"), nodeCheck('process.exit(0)')];
+  const job = checkedJob(c, 'check-order', checks);
+  const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status: 'completed', response: 'ok' }) });
+  assert.equal(final.status, 'failed');
+  assert.deepEqual(final.checkResults.map(item => item.command), checks);
+  assert.deepEqual(final.checkResults.map(item => item.exitCode), [0, 3, 0]);
+  assert.match(final.errorMessage, /check failed/);
+});
+
+test('runner checks: a failed or cancelled worker skips the checks', async () => {
+  const c = fixture();
+  for (const [id, status] of [['check-skipped-failed', 'failed'], ['check-skipped-cancelled', 'cancelled']]) {
+    const job = checkedJob(c, id, [nodeCheck('process.exit(0)')]);
+    const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status, error: 'worker stopped' }) });
+    assert.equal(final.status, status);
+    assert.equal(final.checkResults, undefined);
+    assert.equal(readTaskEvents(c.root, job.id).some(event => event.type === 'task.checking'), false);
+  }
+});
+
+test('runner checks: cancellation during a running check is not overwritten by the final patch', async () => {
+  const c = fixture(), id = 'check-cancel';
+  // spawnSync blocks this thread's timers, so the check's own child process performs the cancellation.
+  const stateUrl = new URL('../scripts/lib/state.mjs', import.meta.url).href;
+  const canceller = join(c.cwd, 'cancel-during-check.mjs');
+  writeFileSync(canceller, [
+    `import { mutateJob } from '${stateUrl}';`,
+    `const root = ${JSON.stringify(c.root)};`,
+    `const id = '${id}';`,
+    "setTimeout(() => mutateJob(root, id, current => ({ ...current, status: 'cancelled', phase: 'cancelled', cancelledAt: new Date().toISOString() })), 200);",
+    'setTimeout(() => {}, 1500);',
+  ].join('\n'));
+  const job = checkedJob(c, id, [`"${process.execPath}" "${canceller}"`]);
+  const final = await runTrackedJob({ root: c.root, job, run: async () => ({ status: 'completed', response: 'done' }) });
+  assert.equal(final.status, 'cancelled');
+  const persisted = readJobFile(c.root, id);
+  assert.equal(persisted.status, 'cancelled');
+  assert.equal(persisted.checkResults.length, 1);
+});
+
+test('delegate --check is repeatable, validates bounds, and follow-ups inherit checks', async () => {
+  const c = fixture();
+  const env = { ...c.env, CLAUDE_BINARY: join(import.meta.dirname, 'fixtures/fake-executor.mjs') };
+  const ctx = { ...c, env };
+  const first = await command(ctx, ['delegate', 'first', '--executor', 'claude', '--check', nodeCheck('process.exit(0)'), '--check', nodeCheck('process.exit(0)'), '--check-timeout-ms', '10000', '--json']);
+  assert.equal(first.code, 0, first.error);
+  const firstId = first.json().taskId;
+  const firstJob = readJobFile(c.root, firstId);
+  assert.deepEqual(firstJob.checks, [nodeCheck('process.exit(0)'), nodeCheck('process.exit(0)')]);
+  assert.equal(firstJob.checkTimeoutMs, 10000);
+  assert.equal((await command(ctx, ['wait', firstId, '--json'])).code, 0);
+  const followUp = await command(ctx, ['follow-up', firstId, 'again', '--json']);
+  assert.equal(followUp.code, 0, followUp.error);
+  const followUpJob = readJobFile(c.root, followUp.json().taskId);
+  assert.deepEqual(followUpJob.checks, firstJob.checks);
+  assert.equal(followUpJob.checkTimeoutMs, 10000);
+  const replaced = await command(ctx, ['delegate', 'third', '--executor', 'claude', '--check', nodeCheck('process.exit(0)'), '--json']);
+  assert.equal(replaced.code, 0, replaced.error);
+  assert.deepEqual(readJobFile(c.root, replaced.json().taskId).checks, [nodeCheck('process.exit(0)')]);
+  assert.match((await command(ctx, ['delegate', 'too many', '--executor', 'claude', ...Array.from({ length: 9 }, () => ['--check', 'x']).flat(), '--json'])).error, /At most 8/);
+  assert.match((await command(ctx, ['delegate', 'bad timeout', '--executor', 'claude', '--check-timeout-ms', '0', '--json'])).error, /positive integer/);
 });

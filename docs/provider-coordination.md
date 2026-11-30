@@ -79,6 +79,8 @@ node scripts/agent-runner.mjs steer TASK_ID --session-id PARENT --message-file c
 node scripts/agent-runner.mjs interrupt TASK_ID --session-id PARENT
 ```
 
+To wake an idle parent once for several parallel tasks, run one background `wait TASK_A TASK_B ... --wake`. It returns when every task has a result, or as soon as any task fails, needs input or loses its worker; `--any` returns on the first task instead. Its per-task entries are compact (status only); read each result with `tasks TASK_ID`.
+
 A wait timeout leaves the task running. A queued control does not prove delivery: inspect `control.completed` for accepted/failed status. Claude queues follow-up input; Codex steers its active turn. `interrupt` is graceful provider interruption, while `cancel` retains process-tree cancellation. CLI tasks reject unsupported controls. Supervisor children retain their internal scope (`supervisor:SUPERVISOR_ID`), while the owning parent can inspect and control them using its own session ID.
 
 `start` exports `AGENT_SESSION_ID`. The packaged `SessionStart` hook also provides direct hosts their parent scope, and populates Claude's environment file when available. Use explicit `--session-id` if the host's tool shell lacks it. Notifications require a nonempty parent scope.

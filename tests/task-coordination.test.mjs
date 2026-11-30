@@ -13,6 +13,16 @@ import { taskRoot } from '../scripts/lib/task-api.mjs';
 import { runMain } from '../scripts/agent-runner.mjs';
 import { notificationHook } from '../scripts/delegation-notifications-hook.mjs';
 
+test('context prompt does not repeat an objective identical to the assignment', () => {
+  const root = makeTempDir('context-dedupe-');
+  const assignment = 'Audit scripts/ for stale files UNIQUE_MARKER';
+  const ref = contextReference(createTaskContext(root, { objective: assignment, decisions: ['read-only'] }));
+  const deduped = contextPrompt(root, ref, { assignment: `${assignment}\n` });
+  assert.doesNotMatch(deduped, /UNIQUE_MARKER/); assert.match(deduped, /identical to the Assignment below/); assert.match(deduped, /read-only/);
+  assert.match(contextPrompt(root, ref, { assignment: 'a different step' }), /UNIQUE_MARKER/);
+  assert.match(contextPrompt(root, ref), /UNIQUE_MARKER/);
+});
+
 test('context snapshots pin revisions, reject stale edits and detect tampering', () => {
   const root = makeTempDir('context-');
   const first = createTaskContext(root, { objective: 'Implement hello', decisions: ['use node'], ownership: { hello: ['hello.mjs'] } });

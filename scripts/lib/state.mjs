@@ -40,7 +40,13 @@ export function mutateJob(root, id, mutate) {
     const current = readJobFile(root, id);
     if (!current) return null;
     const next = mutate({ ...current });
-    if (next) writeJobFile(root, { ...next, updatedAt: next.updatedAt ?? isoNow() });
+    // Stamp every write with a fresh time unless the caller deliberately set
+    // a different updatedAt; a mutate that only changes status still carries
+    // current.updatedAt, which must not be mistaken for an intentional value.
+    if (next) writeJobFile(root, {
+      ...next,
+      updatedAt: next.updatedAt && next.updatedAt !== current.updatedAt ? next.updatedAt : isoNow(),
+    });
     return next;
   });
 }
@@ -81,8 +87,15 @@ export function generateJobId(prefix) {
 
 export function upsertJob(root, job) {
   const merged = withJobLock(root, job.id, () => {
-    const record = readJobFile(root, job.id) ?? job;
-    const next = { ...record, ...job, updatedAt: job.updatedAt ?? record.updatedAt ?? isoNow() };
+    const existing = readJobFile(root, job.id);
+    const record = existing ?? job;
+    // Keep the caller's updatedAt only on creation (no file yet) or when it
+    // differs from the stored value; an update that echoes the old timestamp
+    // must still advance the write time.
+    const updatedAt = !existing || (job.updatedAt && job.updatedAt !== existing.updatedAt)
+      ? (job.updatedAt ?? isoNow())
+      : isoNow();
+    const next = { ...record, ...job, updatedAt };
     writeJobFile(root, next);
     return next;
   });

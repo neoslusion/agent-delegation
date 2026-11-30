@@ -28,6 +28,8 @@ export function detectDefaultBranch(cwd) {
   if (ref.code === 0 && ref.stdout.trim()) return ref.stdout.trim().replace(/^origin\//, '');
   const cfg = git(cwd, ['config', '--get', 'init.defaultBranch']);
   if (cfg.code === 0 && cfg.stdout.trim()) return cfg.stdout.trim();
+  // Without a remote or init.defaultBranch, git's own default may be master; prefer a branch that exists.
+  for (const name of ['main', 'master']) if (git(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]).code === 0) return name;
   return 'main';
 }
 

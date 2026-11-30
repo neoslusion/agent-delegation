@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { resolveDataRoot } from './data-root.mjs';
 import { ROLE_CONTRACTS, roleContract, nativeAgentName } from './roles.mjs';
 import { executorCapabilities } from './executors/capabilities.mjs';
 
 const EXECUTORS = new Set(['agy', 'codex', 'claude', 'opencode']);
-const OPTION_KEYS = new Set(['model', 'effort', 'agent', 'advisor', 'timeoutMs', 'integration']);
+const OPTION_KEYS = new Set(['model', 'effort', 'agent', 'advisor', 'timeoutMs', 'integration', 'startup']);
 const SUPERVISOR_DEFAULTS = {
   maxIterations: 4,
   maxWorkers: 2,
@@ -31,6 +32,8 @@ function object(value, label) {
 
 function options(value, label, role = false) {
   object(value, label);
+  // A role picks one model or an ordered chain, never both.
+  if (role && value.model !== undefined && value.models !== undefined) throw new Error(`${label}: use model or models, not both`);
   for (const [key, entry] of Object.entries(value)) {
     if (role && key === 'executor') {
       if (!EXECUTORS.has(entry)) throw new Error(`${label}: unknown executor ${entry}`);
@@ -42,10 +45,19 @@ function options(value, label, role = false) {
       if (typeof entry !== 'string') throw new Error(`${label}.instructions must be a string`);
     } else if (role && key === 'advisorRole') {
       if (typeof entry !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry)) throw new Error(`${label}.advisorRole must be a role name`);
+    } else if (role && key === 'fallback') {
+      if (typeof entry !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry)) throw new Error(`${label}.fallback must be a role name`);
+    } else if (role && key === 'models') {
+      // An ordered availability chain: the first model runs, the rest are retries.
+      if (!Array.isArray(entry) || entry.length < 1 || entry.length > 8) throw new Error(`${label}.models must be an array of 1 to 8 model names`);
+      if (entry.some(model => typeof model !== 'string' || !model.trim())) throw new Error(`${label}.models entries must be nonempty strings`);
+      if (new Set(entry).size !== entry.length) throw new Error(`${label}.models must not repeat a model`);
     } else if (role && key === 'advisorRounds') {
       if (!Number.isSafeInteger(entry) || entry < 0 || entry > 5) throw new Error(`${label}.advisorRounds must be an integer from 0 to 5`);
     } else if (!OPTION_KEYS.has(key)) {
       throw new Error(`${label}: unsupported option ${key}`);
+    } else if (key === 'startup') {
+      if (!['lean', 'full'].includes(entry)) throw new Error(`${label}.startup must be lean or full`);
     } else if (key === 'timeoutMs') {
       if (!Number.isSafeInteger(entry) || entry <= 0 || entry > 2_147_000_000) throw new Error(`${label}.timeoutMs must be a positive integer below 2147000001`);
     } else if (typeof entry !== 'string' || !entry.trim()) {
@@ -59,8 +71,17 @@ function requireAdvisorRoute(label, advisor, executor, integration = 'cli') {
   if (advisor !== undefined && (executor !== 'claude' || integration !== 'cli')) throw new Error(`${label}: advisor requires the claude executor with cli integration`);
 }
 
-export function loadDelegationConfig(cwd, file) {
-  const configPath = resolve(cwd, file ?? '.agent-delegation.json');
+export const USER_CONFIG_FILE = 'config.json';
+
+// The per-user configuration written by `models` (the /agent-delegation:models command).
+export function userConfigPath(env = process.env) {
+  return join(resolveDataRoot(env), USER_CONFIG_FILE);
+}
+
+export function loadDelegationConfig(cwd, file, env = process.env) {
+  let configPath = resolve(cwd, file ?? '.agent-delegation.json');
+  // A project file wins; otherwise the per-user file applies in every project.
+  if (!file && !existsSync(configPath) && existsSync(userConfigPath(env))) configPath = userConfigPath(env);
   if (!existsSync(configPath) && !file) return { configPath, defaultExecutor: 'opencode', executors: {}, roles: {}, automation: { mode: 'auto', maxParallel: 4 }, supervisor: { ...SUPERVISOR_DEFAULTS } };
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   object(config, 'delegation config');
@@ -81,10 +102,13 @@ export function loadDelegationConfig(cwd, file) {
     options(value, `roles.${role}`, true);
     executorCapabilities(value.executor ?? config.defaultExecutor ?? 'opencode', value.integration ?? config.executors?.[value.executor ?? config.defaultExecutor ?? 'opencode']?.integration);
     if (value.transport === 'native' && !['codex', 'claude'].includes(value.executor ?? config.defaultExecutor ?? 'opencode')) throw new Error(`roles.${role}: native transport requires codex or claude`);
+    if (value.models !== undefined && (value.executor ?? config.defaultExecutor ?? 'opencode') !== 'opencode') throw new Error(`roles.${role}: models is only supported with the opencode executor`);
     requireAdvisorRoute(`roles.${role}`, value.advisor, value.executor ?? config.defaultExecutor ?? 'opencode', value.integration ?? config.executors?.[value.executor ?? config.defaultExecutor ?? 'opencode']?.integration);
     if (value.transport !== 'cli' && value.transport && value.agent) throw new Error(`roles.${role}: agent is only supported with cli transport`);
   }
   for (const [role, value] of Object.entries(config.roles ?? {})) {
+    // Reported to the orchestrator after an availability failure; never switched to automatically.
+    if (value.fallback !== undefined && (value.fallback === role || !config.roles[value.fallback])) throw new Error(`roles.${role}.fallback must name another configured role`);
     if (value.advisorRounds !== undefined && value.advisorRole === undefined) throw new Error(`roles.${role}.advisorRounds requires advisorRole`);
     if (value.advisorRole === undefined) continue;
     const advisor = config.roles[value.advisorRole];
@@ -131,12 +155,19 @@ export function resolveRoute(config, opts) {
   if (!EXECUTORS.has(executor)) throw new Error(`Unknown executor: ${executor}`);
   // A role's model belongs to its executor; changing executor must not carry it across providers.
   const roleOptions = opts.executor && opts.executor !== (role?.executor ?? config.defaultExecutor) ? {} : role;
-  const defaults = { ...config.executors[executor], ...roleOptions };
+  // `models` is a role-level ordered chain, not an executor option: split it into the primary
+  // model and its fallbacks. An explicit model at dispatch time (or an inherited follow-up
+  // model) wins and disables the chain.
+  const { models: roleModels, ...roleDefaults } = roleOptions ?? {};
+  const defaults = { ...config.executors[executor], ...roleDefaults };
+  const chain = Array.isArray(roleModels) && roleModels.length ? roleModels : null;
+  const chainActive = chain !== null && opts.model === undefined;
   const contract = opts.role ? roleContract(opts.role, role) : {};
   const preferred = role?.transport ?? 'cli';
   const transport = opts.executor ? 'cli' : preferred === 'auto' ? (opts.host === executor && ['codex', 'claude'].includes(executor) ? 'native' : 'cli') : preferred;
   return {
     ...defaults,
+    ...(chainActive ? { model: chain[0], ...(chain.length > 1 ? { fallbackModels: chain.slice(1) } : {}) } : {}),
     ...(defaults.timeoutMs ? { 'timeout-ms': String(defaults.timeoutMs) } : {}),
     ...opts,
     executor,

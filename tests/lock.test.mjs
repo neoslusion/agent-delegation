@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, existsSync, openSync, writeSync, closeSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -11,6 +11,32 @@ import { appendTaskEvent, readTaskEvents } from '../scripts/lib/task-events.mjs'
 
 function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
+}
+
+// A filesystem seam that injects failures into the lock's open/create and
+// unlink calls while delegating everything else to the real filesystem.
+function injectedFs(openCodes = [], unlinkCodes = []) {
+  const state = { opens: 0, unlinks: 0 };
+  const fault = code => {
+    const error = new Error(`${code}: injected lock fault`);
+    error.code = code;
+    throw error;
+  };
+  const fs = {
+    openSync(path, flags) {
+      const code = openCodes[state.opens++];
+      if (code) fault(code);
+      return openSync(path, flags);
+    },
+    writeSync: (...args) => writeSync(...args),
+    closeSync: (...args) => closeSync(...args),
+    unlinkSync(path) {
+      const code = unlinkCodes[state.unlinks++];
+      if (code) fault(code);
+      return unlinkSync(path);
+    },
+  };
+  return { fs, state };
 }
 
 test('a lock left by a dead holder is broken instead of wedging every later caller', () => {
@@ -106,4 +132,26 @@ test('the artifact lock serializes concurrent writers in one process', () => {
   const order = [];
   for (let n = 0; n < 5; n++) withArtifactLock(dir, () => { order.push(n); });
   assert.deepEqual(order, [0, 1, 2, 3, 4]);
+});
+
+test('Windows lock contention is retried while other open errors still throw', () => {
+  const root = tempDir('lock-fault-');
+  const id = 'faulted-task';
+  const { fs, state } = injectedFs(['EPERM', 'EACCES', 'EBUSY']);
+  appendTaskEvent(root, id, 'task.started', { n: 0 }, fs);
+  for (let n = 1; n < 6; n++) appendTaskEvent(root, id, 'task.progress', { n });
+  assert.equal(state.opens, 4, 'the injected lock filesystem was not used for the event lock');
+  const events = readTaskEvents(root, id);
+  assert.deepEqual(events.map(event => event.sequence), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(events.map(event => event.data.n), [0, 1, 2, 3, 4, 5]);
+  const unrelated = injectedFs(['ENOSPC']);
+  assert.throws(() => appendTaskEvent(root, id, 'task.failed', {}, unrelated.fs), /ENOSPC/);
+});
+
+test('a contended lock release is retried so the lock file is actually removed', () => {
+  const path = join(tempDir('lock-release-'), '.lock');
+  const { fs, state } = injectedFs([], ['EPERM']);
+  assert.equal(withLock(path, () => 'done', fs), 'done');
+  assert.equal(existsSync(path), false);
+  assert.equal(state.unlinks, 2, 'the injected lock filesystem was not used for the release');
 });

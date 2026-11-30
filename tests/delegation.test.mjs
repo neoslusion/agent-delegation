@@ -73,6 +73,34 @@ test('routing defaults and roles never carry models across executor overrides', 
   assert.throws(() => resolveRoute(config, { role: 'missing' }), /Unknown role/);
 });
 
+test('a role model list is validated and split into a primary model and its fallbacks', () => {
+  const config = roles => loadDelegationConfig(mkdtempSync(join(tmpdir(), 'models-chain-')), writeConfig({ roles }));
+  const writer = { executor: 'opencode', models: ['opencode/a', 'opencode/b', 'opencode/c'] };
+  assert.deepEqual(config({ writer }).roles.writer.models, writer.models);
+  assert.throws(() => config({ writer: { executor: 'opencode', models: [] } }), /1 to 8/);
+  assert.throws(() => config({ writer: { executor: 'opencode', models: ['a', 'a'] } }), /must not repeat/);
+  assert.throws(() => config({ writer: { executor: 'opencode', models: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] } }), /1 to 8/);
+  assert.throws(() => config({ writer: { executor: 'opencode', model: 'a', models: ['b'] } }), /use model or models, not both/);
+  assert.throws(() => config({ writer: { executor: 'codex', models: ['gpt-a', 'gpt-b'] } }), /opencode executor/);
+});
+
+test('a role model chain routes to its first model and disables on an explicit or executor override', () => {
+  const config = loadDelegationConfig(mkdtempSync(join(tmpdir(), 'models-route-')), writeConfig({
+    executors: { codex: { model: 'codex-model' } },
+    roles: { writer: { executor: 'opencode', models: ['opencode/a', 'opencode/b', 'opencode/c'] } },
+  }));
+  const route = resolveRoute(config, { role: 'writer' });
+  assert.equal(route.model, 'opencode/a');
+  assert.deepEqual(route.fallbackModels, ['opencode/b', 'opencode/c']);
+  assert.equal(route.models, undefined, 'the config list is not an executor option');
+  const explicit = resolveRoute(config, { role: 'writer', model: 'opencode/z' });
+  assert.equal(explicit.model, 'opencode/z');
+  assert.equal(explicit.fallbackModels, undefined);
+  const switched = resolveRoute(config, { role: 'writer', executor: 'codex' });
+  assert.equal(switched.model, 'codex-model');
+  assert.equal(switched.fallbackModels, undefined);
+});
+
 test('role routing works through the actual runner and never inherits host bypass', async () => {
   const c = context();
   c.env.AGY_APPROVE_ALL = '1';
@@ -98,6 +126,34 @@ test('review permissions remain restrictive even with explicit approval', () => 
   assert.ok(!buildCodexArgs(input).includes('--dangerously-bypass-approvals-and-sandbox'));
   assert.ok(buildClaudeArgs(input).includes('Read,Glob,Grep'));
   assert.ok(!buildClaudeArgs(input).includes('--dangerously-skip-permissions'));
+});
+
+test('Claude workers start lean (no host MCP servers, user plugins or user instructions) unless startup is full', () => {
+  const lean = buildClaudeArgs({ options: {} });
+  for (const flag of ['--strict-mcp-config', '--exclude-dynamic-system-prompt-sections']) assert.ok(lean.includes(flag), flag);
+  assert.equal(lean[lean.indexOf('--setting-sources') + 1], 'project,local');
+  const full = buildClaudeArgs({ options: { startup: 'full' } });
+  for (const flag of ['--strict-mcp-config', '--setting-sources']) assert.ok(!full.includes(flag), flag);
+  // The advisor's own server is passed explicitly, so strict MCP still loads it.
+  const advised = buildClaudeArgs({ options: { advisorServer: { name: 'delegation', command: 'node', args: ['server.mjs'] } } });
+  assert.ok(advised.includes('--strict-mcp-config') && advised.includes('--mcp-config'));
+  assert.throws(() => loadDelegationConfig(mkdtempSync(join(tmpdir(), 'startup-')), writeConfig({ roles: { r: { executor: 'claude', startup: 'huge' } } })), /startup must be lean or full/);
+});
+
+function writeConfig(config) {
+  const file = join(mkdtempSync(join(tmpdir(), 'startup-config-')), 'config.json');
+  writeFileSync(file, JSON.stringify(config));
+  return file;
+}
+
+test('a role startup option reaches the Claude worker through delegate', async () => {
+  for (const [startup, expectLean] of [[undefined, true], ['full', false]]) {
+    const c = context();
+    writeFileSync(join(c.cwd, '.agent-delegation.json'), JSON.stringify({ roles: { reviewer: { executor: 'claude', ...(startup ? { startup } : {}) } } }));
+    assert.equal(await runMain(['delegate', '--role', 'reviewer', '--wait', '--wait-timeout-ms', '60000', '--json', '--', 'check'], c), 0, c.errors.join(''));
+    const { args } = JSON.parse(readFileSync(c.env.FAKE_EXECUTOR_CAPTURE));
+    assert.equal(args.includes('--strict-mcp-config'), expectLean, `startup=${startup}`);
+  }
 });
 
 test('approved Codex writers bypass approvals without also passing -a, which Codex rejects', () => {

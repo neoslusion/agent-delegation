@@ -95,7 +95,9 @@ A typical configuration looks like this; the committed
 ```
 
 The orchestrator owns the conversation, integration and completion. Planner, advisor, executor and
-reviewer are optional roles, not a fixed sequence. [Configuration](docs/configuration.md) covers
+reviewer are optional roles, not a fixed sequence. The recommended shape is two layers: the
+orchestrator plans and judges, executors write, and a reviewer on a different model family checks
+only risky diffs. [Configuration](docs/configuration.md) covers
 model options, transports, advisor roles, `start`, automation limits, the direct runner and the
 OpenCode/agy caveats.
 

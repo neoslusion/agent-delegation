@@ -23,6 +23,7 @@ import { loadDelegationConfig, resolveRoute } from './lib/delegation-config.mjs'
 import { resolveSupervisor, finishSupervisor } from './lib/supervisor-state.mjs';
 import { contextPrompt, contextReference, readTaskContext } from './lib/task-context.mjs';
 import { appendTaskEvent } from './lib/task-events.mjs';
+import { abortTaskProviderSession } from './lib/task-provider-abort.mjs';
 import { adviseTurns, advisorServer } from './lib/advisor.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -54,10 +55,10 @@ export async function runMain(argv, { cwd = process.cwd(), env = process.env, ou
     if (!legacy && opts.unknown?.length) throw new Error(`Unknown flags: ${opts.unknown.join(', ')}`);
     cwd = resolve(cwd, opts.cwd ?? '.');
     if (opts['session-id']) env = { ...env, AGENT_SESSION_ID: opts['session-id'] };
-    const ctx = { cwd, env, out, err, legacy, root: resolveStateRoot(dataRoot, workspaceSlug(cwd)), routing: legacy ? null : loadDelegationConfig(cwd, opts.config) };
+    const ctx = { cwd, env, out, err, legacy, root: resolveStateRoot(dataRoot, workspaceSlug(cwd)), routing: legacy ? null : loadDelegationConfig(cwd, opts.config, env) };
     switch (subcommand) {
       case 'config':
-        write(out, JSON.stringify(ctx.routing ?? loadDelegationConfig(cwd, opts.config), null, 2));
+        write(out, JSON.stringify(ctx.routing ?? loadDelegationConfig(cwd, opts.config, env), null, 2));
         return 0;
       case 'executors':
         write(out, JSON.stringify(list()));
@@ -161,9 +162,11 @@ function runOptions(opts, ctx, extra = {}) {
     integration: opts.integration ?? 'cli',
     stateRoot: ctx.root,
     model: opts.model,
+    fallbackModels: opts.fallbackModels,
     effort: opts.effort,
     agent: opts.agent,
     advisor: opts.advisor,
+    startup: opts.startup,
     readOnly: opts.readOnly === true,
     conversation: extra.conversation ?? opts.conversation ?? null,
     approveAll: ctx.legacy ? resolveApproveAll({
@@ -215,6 +218,7 @@ function buildProgressHandlers(ctx, job, progress) {
 }
 
 export async function runForeground(ctx, job, opts, extra = {}) {
+  const assignment = job.request;
   if (!ctx.legacy && opts.instructions) job.request = `${opts.instructions}\n\nAssignment:\n${job.request}`;
   const executor = get(job.executor, opts.integration);
   const options = runOptions(opts, ctx, extra);
@@ -222,7 +226,7 @@ export async function runForeground(ctx, job, opts, extra = {}) {
   if (opts['context-id']) {
     const snapshot = readTaskContext(ctx.root, opts['context-id'], opts['context-revision'] ? Number(opts['context-revision']) : null);
     job.context = contextReference(snapshot);
-    job.request = `${contextPrompt(ctx.root, job.context)}\n\nAssignment:\n${job.request}`;
+    job.request = `${contextPrompt(ctx.root, job.context, { assignment })}\n\nAssignment:\n${job.request}`;
   }
   if (!job.logFile) createJobLogFile(ctx.root, job);
   const advisorRoute = ctx.legacy ? null : opts['advisor-route'] ?? null;
@@ -241,6 +245,17 @@ export async function runForeground(ctx, job, opts, extra = {}) {
         return result;
       };
       const result = await turn(job.request);
+      // An executor may switch models when the first cannot run. Later turns (advisor resumes)
+      // and follow-ups keep the model that actually ran, and the chain applies to the first turn only.
+      if (result.model && result.model !== options.model) {
+        options.model = result.model;
+        if (job.execution) {
+          const { fallbackModels, ...execution } = job.execution;
+          job.execution = { ...execution, model: result.model };
+          progress.update({ model: result.model, execution: job.execution });
+        } else progress.update({ model: result.model });
+      }
+      options.fallbackModels = undefined;
       if (!advisorRoute) return result;
       return adviseTurns({ root: ctx.root, job, route: advisorRoute, rounds: opts['advisor-rounds'] ?? 2, result, resume: turn, env: ctx.env,
         isCancelled: () => readJobFile(ctx.root, job.id)?.status === 'cancelled' });
@@ -430,9 +445,12 @@ async function cmdResult(argv, ctx) {
   return 0;
 }
 
-async function cancelTrackedJob(root, job) {
+async function cancelTrackedJob(root, job, env) {
   if (!job.pid) throw new Error(`job ${job.id} has no pid to cancel`);
   if (!job.processIdentity || job.processIdentity.pid !== job.pid) throw new Error(`job ${job.id} has no verifiable process identity; refusing to signal pid ${job.pid}`);
+  // Stop the provider-side session first: killing the local client alone leaves
+  // an OpenCode service session free to keep editing files after the cancel.
+  try { abortTaskProviderSession(root, job, env); } catch {}
   await get(job.executor).cancel(job.pid);
 }
 
@@ -449,7 +467,7 @@ async function cmdCancel(argv, ctx) {
     const job = resolveCancelableJob(jobs, id);
     mutateJob(ctx.root, job.id, current => current.status === 'cancelled' ? current : { ...current, status: 'cancelled', phase: 'cancelled', cancelledAt: isoNow() });
     appendTaskEvent(ctx.root, job.id, 'task.cancelled', { context: job.context ?? null });
-    await cancelTrackedJob(ctx.root, job);
+    await cancelTrackedJob(ctx.root, job, ctx.env);
     write(ctx.out, `Cancelled job ${job.id}`);
     return 0;
   }
@@ -466,6 +484,7 @@ async function cmdCancel(argv, ctx) {
     mutateJob(ctx.root, child.id, current => current.status === 'cancelled' ? current : { ...current, status: 'cancelled', phase: 'cancelled', cancelledAt: isoNow() });
     appendTaskEvent(ctx.root, child.id, 'task.cancelled', { context: child.context ?? null });
     if (child.processIdentity?.pid === child.pid) {
+      try { abortTaskProviderSession(ctx.root, child, ctx.env); } catch {}
       try { await get(child.executor).cancel(child.pid); } catch {}
     }
   }

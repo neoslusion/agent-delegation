@@ -31,6 +31,31 @@ global model or permission settings. You can also open Codex or Claude normally;
 orchestration instructions still apply. A running host session does not change models when the
 configuration file is edited.
 
+## Per-user models (`/agent-delegation:models`)
+
+Without a project `.agent-delegation.json`, the runner reads a per-user configuration from
+`config.json` in its data directory (the same per-user directory as task state; see
+[security](security.md)). A project file always wins over it.
+
+In Claude Code, `/agent-delegation:models` manages that file interactively. It probes every
+installed provider (OpenCode's `opencode models`, Codex App Server, Claude Agent SDK, agy
+readiness), shows each full catalog with effort levels, and asks which model each role uses.
+Any model ID can be typed. An ID missing from the catalog is saved with a `[not in catalog]`
+warning rather than refused, because catalogs can lag new releases. `/agent-delegation:models refresh`
+only shows the table. The same operations are available from the runner:
+
+```sh
+node scripts/agent-runner.mjs models                      # refresh catalogs and show roles
+node scripts/agent-runner.mjs models set writer --executor opencode --model opencode/hy4-flash-free --fallback writer-alt
+node scripts/agent-runner.mjs models set writer --models opencode/hy4-flash-free,opencode/deepseek-v4.1-flash-free
+node scripts/agent-runner.mjs models set reviewer --executor codex --model gpt-5.6-luna --effort medium --purpose reviewer
+node scripts/agent-runner.mjs models unset writer
+```
+
+Each change is validated through the normal loader and replaces the file atomically. A rejected
+change leaves the previous configuration in place. Changing a role's executor drops its previous
+model and effort.
+
 ## Roles
 
 The orchestrator owns the conversation, integration and completion. Optional roles provide
@@ -88,9 +113,23 @@ Executor and role entries accept:
 | `advisor` | Claude CLI advisor model. |
 | `timeoutMs` | Per-task executor timeout. |
 | `integration` | `cli`, Codex `app-server`, Claude `agent-sdk`, or Antigravity `acp`. |
+| `startup` | Claude CLI only. `lean` (default) starts the worker with `--strict-mcp-config --setting-sources project,local`: none of the host's MCP servers, user plugins or user-level instructions, but still the project's `CLAUDE.md`/`AGENTS.md`. Measured on a trivial task: about 126K to 10K tokens of context. `full` inherits everything. |
 
-Roles additionally accept `executor`, `transport`, `purpose`, extra `instructions`, `advisorRole`
-and `advisorRounds`. Explicit CLI options override role options, then executor defaults. Changing
+Roles additionally accept `executor`, `transport`, `purpose`, extra `instructions`, `advisorRole`,
+`advisorRounds`, `fallback` and `models`. `fallback` names another role. When a task fails, the task record
+reports it so the orchestrator can choose to redispatch; nothing switches to it automatically.
+
+`models` is an ordered list of 1–8 OpenCode model names, such as
+`["opencode/hy4-flash-free", "opencode/deepseek-v4.1-flash-free"]`. A task starts on the first
+model; if that model cannot run (a provider availability error such as a rate limit, quota,
+overload, a missing model or a network reset, or a run that never started a step) without editing
+any file, the same task is retried on the next model in a fresh session, and each switch emits a
+`task.model_fallback` event. A model that ran but produced poor work is never switched away from,
+and cancels or timeouts never fall back. `models` requires the `opencode` executor, cannot be
+combined with `model`, and an explicit `--model` at dispatch time disables the chain.
+`models set ROLE --models a,b,c` saves the chain (and clears `model`); `--model X` clears it.
+
+Explicit CLI options override role options, then executor defaults. Changing
 `--executor` discards the previous executor's model options while preserving the role contract.
 
 | Transport | Behavior |

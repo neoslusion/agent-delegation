@@ -1,7 +1,37 @@
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { isoNow, generateJobId, mutateJob, readJobFile, resolveJobLogFile, upsertJob } from './state.mjs';
 import { appendTaskEvent } from './task-events.mjs';
+import { MODEL_UNAVAILABLE } from './executors/opencode.mjs';
+
+export const DEFAULT_CHECK_TIMEOUT_MS = 600000;
+const CHECK_TAIL_LINES = 40;
+const CHECK_TAIL_CHARS = 4000;
+const CHECK_FAILURE_LINES = 20;
+const CHECK_FAILURE_CHARS = 300;
+
+// Failure markers from node:test (✖, TAP `not ok`, summary lines and the `test at` location that follows one),
+// pytest (FAILED/ERROR) and generic thrown errors. Scanning the whole output keeps a failing test name visible
+// even when the tail holds only a stack trace.
+function extractCheckFailures(output) {
+  const failures = [], seen = new Set();
+  for (const raw of String(output).split(/\r?\n/)) {
+    const text = raw.trim();
+    const matched = text.startsWith('✖ ') || text.startsWith('not ok ')
+      || text.includes('# fail') || text.includes('failing tests')
+      || /^test at .+:\d+/.test(text)
+      || text.startsWith('FAILED ') || text.startsWith('ERROR ')
+      || text.startsWith('Error:') || text.startsWith('error:');
+    if (!matched) continue;
+    const line = text.slice(0, CHECK_FAILURE_CHARS);
+    if (seen.has(line)) continue;
+    seen.add(line);
+    failures.push(line);
+    if (failures.length >= CHECK_FAILURE_LINES) break;
+  }
+  return failures;
+}
 
 export const KIND_LABELS = {
   task: 'Task',
@@ -68,11 +98,26 @@ export function appendLogBlock(root, job, text) {
 
 export function createProgressReporter(root, job) {
   const updater = createJobProgressUpdater(root, job);
+  let running = false;
+  // The first progress event means the worker is doing real work: leave `starting`.
+  // Mark it once and fold the write into the event's own patch so the phase is never
+  // written per event. An explicit setPhase (e.g. `acting`/`responding`) wins.
+  const markRunning = () => {
+    if (running) return false;
+    running = true;
+    return true;
+  };
   return {
-    update: (patch) => updater.patch(patch),
-    setPhase: (phase) => updater.setPhase(phase),
-    log: (line) => appendLogLine(root, job, line),
-    event: (type, data) => appendTaskEvent(root, job.id, type, data),
+    update: (patch) => updater.patch(markRunning() ? { phase: 'running', ...patch } : patch),
+    setPhase: (phase) => { running = true; return updater.setPhase(phase); },
+    log: (line) => {
+      if (markRunning()) updater.patch({ phase: 'running' });
+      return appendLogLine(root, job, line);
+    },
+    event: (type, data) => {
+      if (markRunning()) updater.patch({ phase: 'running' });
+      return appendTaskEvent(root, job.id, type, data);
+    },
   };
 }
 
@@ -96,6 +141,43 @@ export function createJobProgressUpdater(root, job) {
   };
 }
 
+// The runner, not the worker, verifies acceptance commands. It runs in the worker process with the
+// worker's environment, minus the flags that would make a child think it is itself a worker or a test.
+function runAcceptanceChecks(root, job) {
+  // Checks can take minutes; expose that state so parent views stop showing a live worker.
+  createJobProgressUpdater(root, job).setPhase('checking');
+  appendTaskEvent(root, job.id, 'task.checking', { count: job.checks.length, commands: job.checks.slice(0, 8) });
+  const configured = Number(job.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
+  const timeoutMs = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_CHECK_TIMEOUT_MS;
+  const env = { ...process.env };
+  delete env.AGENT_DELEGATION_WORKER;
+  delete env.NODE_TEST_CONTEXT;
+  return job.checks.map(command => {
+    const startedAt = Date.now();
+    let child;
+    try {
+      child = spawnSync(String(command), {
+        shell: true,
+        cwd: job.workspaceRoot ?? process.cwd(),
+        env,
+        timeout: timeoutMs,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+    } catch (error) {
+      child = { error, status: null };
+    }
+    const timedOut = child.error?.code === 'ETIMEDOUT';
+    const exitCode = child.status ?? null;
+    const failed = timedOut || (exitCode ?? 1) !== 0;
+    const output = `${child.stdout ?? ''}${child.stderr ?? ''}` || (child.error ? String(child.error.message) : '');
+    const tail = output.split(/\r?\n/).slice(-CHECK_TAIL_LINES).join('\n').slice(-CHECK_TAIL_CHARS);
+    const result = { command: String(command), exitCode, timedOut, durationMs: Date.now() - startedAt, tail };
+    if (failed) result.failures = extractCheckFailures(output);
+    return result;
+  });
+}
+
 export async function runTrackedJob({ root, job, run }) {
   const updater = createJobProgressUpdater(root, job);
   // A queued dispatch already exists on disk; preserve its newly prepared prompt.
@@ -106,10 +188,36 @@ export async function runTrackedJob({ root, job, run }) {
     const result = await run(createProgressReporter(root, job));
     const persisted = readJobFile(root, job.id);
     if (persisted?.status === 'cancelled') return persisted;
-    const status = result?.status ?? 'completed';
-    if (!['completed', 'failed', 'cancelled'].includes(status)) throw new Error(`Invalid task terminal status: ${status}`);
-    updater.patch({ status, phase: status === 'completed' ? 'done' : status, result, completedAt: isoNow(), exitCode: result?.exitCode ?? (status === 'completed' ? 0 : 1), errorMessage: result?.error ?? null });
-    appendTaskEvent(root, job.id, `task.${status}`, { conversationId: job.conversationId ?? result?.conversationId ?? null, summary: String(result?.response ?? '').slice(0, 8192), error: String(result?.error ?? '').slice(0, 8192) || null, changedFiles: result?.changedFiles?.slice(0, 256) ?? [], context: job.context ?? null });
+    const workerStatus = result?.status ?? 'completed';
+    if (!['completed', 'failed', 'cancelled'].includes(workerStatus)) throw new Error(`Invalid task terminal status: ${workerStatus}`);
+    let status = workerStatus;
+    let errorMessage = result?.error ?? null;
+    let checkResults;
+    if (workerStatus === 'completed' && job.checks?.length) {
+      checkResults = runAcceptanceChecks(root, job);
+      // Checks can take minutes; a parent may cancel the task while they run. Never revive it.
+      const during = readJobFile(root, job.id);
+      if (during?.status === 'cancelled') {
+        const kept = checkResults.length
+          ? mutateJob(root, job.id, current => current?.status === 'cancelled' ? { ...current, checkResults, updatedAt: isoNow() } : current)
+          : null;
+        return kept ?? during;
+      }
+      const failed = checkResults.find(item => item.timedOut || (item.exitCode ?? 1) !== 0);
+      if (failed) {
+        status = 'failed';
+        errorMessage = `check failed: ${failed.command} (exit ${failed.exitCode ?? 1})`;
+      }
+    }
+    // A provider that could not run the model is not a quality failure: tell the parent so it can
+    // redispatch. An imposed timeout and a worker that edited files do not qualify.
+    const unavailable = status === 'failed'
+      && MODEL_UNAVAILABLE.test(String(errorMessage ?? ''))
+      && !/^Executor timed out/.test(String(errorMessage ?? ''))
+      && !result?.changedFiles?.length;
+    const exitCode = status === 'failed' && workerStatus === 'completed' ? 1 : (result?.exitCode ?? (status === 'completed' ? 0 : 1));
+    updater.patch({ status, phase: status === 'completed' ? 'done' : status, result, ...(checkResults ? { checkResults } : {}), completedAt: isoNow(), exitCode, errorMessage, ...(unavailable ? { unavailable: true } : {}) });
+    appendTaskEvent(root, job.id, `task.${status}`, { conversationId: job.conversationId ?? result?.conversationId ?? null, summary: String(result?.response ?? '').slice(0, 8192), error: String(errorMessage ?? '').slice(0, 8192) || null, changedFiles: result?.changedFiles?.slice(0, 256) ?? [], context: job.context ?? null, ...(unavailable ? { unavailable: true } : {}) });
   } catch (err) {
     const persisted = readJobFile(root, job.id);
     if (persisted?.status === 'cancelled') return persisted;

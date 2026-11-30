@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeTempDir } from '../scripts/lib/fs.mjs';
 import { resolveStateRoot, readJobFile, listJobs, upsertJob } from '../scripts/lib/state.mjs';
 import {
@@ -76,6 +77,38 @@ test('runTrackedJob failure marks failed with errorMessage', async () => {
   assert.equal(final.phase, 'failed');
   assert.equal(final.errorMessage, 'boom');
   assert.equal(final.exitCode, 1);
+});
+
+test('runTrackedJob advances phase starting -> running on progress -> checking during checks -> done', async () => {
+  const root = newRoot();
+  const id = 'phase-task';
+  const capture = join(root, 'phase-during-check.txt');
+  const stateUrl = new URL('../scripts/lib/state.mjs', import.meta.url).href;
+  const observer = join(root, 'observe-phase.mjs');
+  const job = save(root, createJobRecord({ executor: 'fake', kind: 'task', request: 'x', workspaceRoot: root,
+    overrides: { id, checks: [`"${process.execPath}" "${observer}"`] } }));
+  // spawnSync blocks this thread, so the check's own child reads the persisted phase while it runs.
+  writeFileSync(observer, [
+    `import { readJobFile } from '${stateUrl}';`,
+    `import { writeFileSync } from 'node:fs';`,
+    `writeFileSync(${JSON.stringify(capture)}, readJobFile(${JSON.stringify(root)}, '${id}').phase);`,
+    'setTimeout(() => {}, 1000);', // keep the check slow (~1 s)
+  ].join('\n'));
+  let phaseAfterProgress;
+  const final = await runTrackedJob({
+    root,
+    job,
+    run: async (progress) => {
+      progress.update({ conversationId: 'conv-1' });
+      phaseAfterProgress = readJobFile(root, id).phase;
+      return { status: 'completed', response: 'done' };
+    },
+  });
+  assert.equal(phaseAfterProgress, 'running');
+  assert.equal(readFileSync(capture, 'utf8'), 'checking');
+  assert.equal(final.status, 'completed');
+  assert.equal(final.phase, 'done');
+  assert.equal(readJobFile(root, id).phase, 'done');
 });
 
 test('progress reporter persists patches and appends to log', () => {

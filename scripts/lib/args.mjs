@@ -46,9 +46,10 @@ export const VALUE_FLAGS = new Set([
   'wait-timeout-ms',
 ]);
 
-export function parseArgs(argv, { extraBool = [], extraValue = [] } = {}) {
+export function parseArgs(argv, { extraBool = [], extraValue = [], repeatable = [] } = {}) {
   const bools = new Set([...BOOL_FLAGS, ...extraBool]);
   const values = new Set([...VALUE_FLAGS, ...extraValue]);
+  const repeated = new Set(repeatable);
   const opts = {};
   const positionals = [];
   let parsing = true;
@@ -73,8 +74,11 @@ export function parseArgs(argv, { extraBool = [], extraValue = [] } = {}) {
         }
         opts[name.slice(3)] = false;
       } else if (values.has(name)) {
-        opts[name] = inlineValue ?? argv[++i];
-        if (opts[name] === undefined) throw new Error(`flag --${name} requires a value`);
+        const value = inlineValue ?? argv[++i];
+        if (value === undefined) throw new Error(`flag --${name} requires a value`);
+        // Repeatable value flags keep every occurrence, in command-line order.
+        if (repeated.has(name)) (opts[name] ??= []).push(value);
+        else opts[name] = value;
       } else {
         opts.unknown = opts.unknown ?? [];
         opts.unknown.push(inlineValue !== null ? `${name}=${inlineValue}` : name);
@@ -84,4 +88,16 @@ export function parseArgs(argv, { extraBool = [], extraValue = [] } = {}) {
     positionals.push(arg);
   }
   return { opts, positionals };
+}
+
+// Names the offending flag: unrecognized flags are collected under opts.unknown, not as their own keys.
+export function rejectUnsupported(opts, allowed, command) {
+  const bad = [...(opts.unknown ?? []), ...Object.keys(opts).filter(key => key !== 'unknown' && !allowed.includes(key))];
+  if (bad.length) throw new Error(`${bad.map(name => `--${name}`).join(', ')} ${bad.length > 1 ? 'are' : 'is'} not supported by ${command}; run help for usage`);
+}
+
+// --help / -h before a `--` separator asks for usage rather than naming a task.
+export function wantsHelp(argv) {
+  const end = argv.indexOf('--');
+  return (end < 0 ? argv : argv.slice(0, end)).some(arg => arg === '--help' || arg === '-h');
 }

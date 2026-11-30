@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { parseArgs } from './args.mjs';
-import { resolveStateRoot, listJobs } from './state.mjs';
+import { join, resolve } from 'node:path';
+import { parseArgs, rejectUnsupported } from './args.mjs';
+import { resolveStateRoot, listJobs, isoNow } from './state.mjs';
 import { resolveDataRoot } from './data-root.mjs';
+import { writeJsonAtomic } from './fs.mjs';
 import { workspaceSlug } from './workspace.mjs';
 import { listSupervisors } from './supervisor-state.mjs';
 import { resolveResultJob } from './job-control.mjs';
@@ -18,6 +19,19 @@ export function taskSession(env) {
 export function dataBase(env) {
   return resolveDataRoot(env);
 }
+export function recordHostSession(env, sessionId) {
+  const pid = env.CLAUDE_PID;
+  if (typeof pid !== 'string' || !/^[1-9]\d*$/.test(pid)) return;
+  writeJsonAtomic(join(dataBase(env), 'host-sessions', `${pid}.json`), { sessionId, updatedAt: isoNow() });
+}
+export function hostSession(env, ppid = process.ppid) {
+  const fallback = { sessionId: taskSession(env), source: 'env' };
+  try {
+    const data = JSON.parse(readFileSync(join(dataBase(env), 'host-sessions', `${env.CLAUDE_PID ?? ppid}.json`), 'utf8'));
+    if (typeof data?.sessionId === 'string' && data.sessionId) return { sessionId: data.sessionId, source: 'host' };
+  } catch {}
+  return fallback;
+}
 export function taskRoot(cwd, env) {
   return resolveStateRoot(dataBase(env), workspaceSlug(cwd));
 }
@@ -32,7 +46,7 @@ export async function runTaskApi(command, argv, context = {}) {
   try {
     const { opts, positionals } = parseArgs(argv);
     const extras = { 'context-create': ['context-file'], 'context-show': ['context-revision'], 'context-update': ['context-file', 'expected-revision'], events: ['after', 'wait', 'timeout-ms'], notifications: ['ack'], steer: ['message-file'], interrupt: [] }[command];
-    for (const key of Object.keys(opts)) if (!['cwd', 'session-id', 'json', ...extras].includes(key)) throw new Error(`--${key} is not supported by ${command}`);
+    rejectUnsupported(opts, ['cwd', 'session-id', 'json', ...extras], command);
     if (env.AGENT_DELEGATION_WORKER === '1' && !['context-show', 'events'].includes(command)) throw new Error('A delegated worker cannot mutate parent context, controls, or notification delivery');
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
     const root = taskRoot(cwd, env), sessionId = opts['session-id'] ?? taskSession(env);

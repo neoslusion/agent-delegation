@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { listJobs } from './lib/state.mjs';
 import { listSupervisors } from './lib/supervisor-state.mjs';
 import { pendingNotifications, acknowledgeNotifications } from './lib/task-events.mjs';
-import { taskRoot, taskSession } from './lib/task-api.mjs';
+import { taskRoot, taskSession, recordHostSession } from './lib/task-api.mjs';
 
 export function notificationHook(input, { env = process.env } = {}) {
   if (env.AGENT_DELEGATION_WORKER === '1' || input.parent_session_id || input.agent_type?.startsWith('delegation-')) return {};
@@ -12,6 +12,7 @@ export function notificationHook(input, { env = process.env } = {}) {
   if (typeof sessionId !== 'string' || !sessionId || !input.cwd) return {};
   const event = input.hook_event_name;
   if (!['SessionStart', 'UserPromptSubmit'].includes(event)) return {};
+  try { recordHostSession(env, sessionId); } catch {}
   if (event === 'SessionStart') {
     const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
     if (env.CLAUDE_ENV_FILE && !env.AGENT_SESSION_ID) appendFileSync(env.CLAUDE_ENV_FILE, `\nexport AGENT_SESSION_ID=${quote(sessionId)}\n`);

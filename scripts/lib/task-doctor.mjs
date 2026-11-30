@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { parseArgs } from './args.mjs';
+import { parseArgs, rejectUnsupported } from './args.mjs';
 import { taskRoot, taskSession } from './task-api.mjs';
 import { visibleTasks, selectTask, TERMINAL_TASKS } from './task-view.mjs';
 import { mutateJob, isoNow } from './state.mjs';
@@ -31,7 +31,7 @@ export async function runTaskDoctor(argv, context = {}) {
   const out = context.out ?? process.stdout, err = context.err ?? process.stderr, env = context.env ?? process.env;
   try {
     const { opts, positionals } = parseArgs(argv, { extraBool: ['repair'] });
-    for (const key of Object.keys(opts)) if (!['cwd', 'session-id', 'json', 'all', 'repair'].includes(key)) throw new Error(`--${key} is not supported by doctor`);
+    rejectUnsupported(opts, ['cwd', 'session-id', 'json', 'all', 'repair'], 'doctor');
     if (positionals.length > 1) throw new Error('doctor accepts at most one task ID');
     if (opts.repair && (opts.all || !positionals.length)) throw new Error('--repair requires one owned task ID and cannot use --all');
     if (env.AGENT_DELEGATION_WORKER === '1' && opts.repair) throw new Error('A delegated worker cannot repair parent tasks');
@@ -59,6 +59,7 @@ export async function runTaskDoctor(argv, context = {}) {
       report.repaired = true;
     }
     out.write(opts.json ? JSON.stringify({ tasks: reports, count: reports.length }) + '\n'
+      : !reports.length ? `No tasks visible for ${opts.all ? 'any session' : 'this session; pass --session-id ID or --all'}.\n`
       : reports.map(report => `${report.taskId}: ${report.finding}${report.repaired ? ' (repaired)' : ''}\n${report.actions.map(action => `  ${action}`).join('\n')}`).join('\n') + '\n');
     return 0;
   } catch (error) { err.write(`error: ${error.message}\n`); return 1; }

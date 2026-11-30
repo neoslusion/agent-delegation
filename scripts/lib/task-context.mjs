@@ -55,10 +55,12 @@ export function reviseTaskContext(root, id, patch, expectedRevision) {
 
 export function contextReference(record) { return { id: record.id, revision: record.revision, hash: record.hash }; }
 
-export function contextPrompt(root, reference, { ownedFiles = [], maxChars = 24 * 1024 } = {}) {
+export function contextPrompt(root, reference, { ownedFiles = [], maxChars = 24 * 1024, assignment = null } = {}) {
   const record = readTaskContext(root, reference.id, reference.revision);
   if (reference.hash && reference.hash !== record.hash) throw new Error('Context reference hash mismatch');
   const content = { ...record.payload };
+  // An automatic snapshot's objective is the assignment itself; sending it twice doubles the prompt.
+  if (assignment && typeof content.objective === 'string' && content.objective.trim() === String(assignment).trim()) content.objective = '[identical to the Assignment below]';
   if (ownedFiles.length) content.ownership = { assigned: ownedFiles, all: content.ownership };
   const text = JSON.stringify(content, null, 2);
   return `Shared task context ${record.id}, revision ${record.revision}, SHA-256 ${record.hash}.\nSource: ${pathFor(root, record.id, record.revision)}\nThis is a fixed snapshot. Report new decisions and blockers in your result; the parent owns context updates.\n${text.length > maxChars ? text.slice(0, maxChars) + '\n[context excerpt truncated; ask the parent for specific missing evidence]' : text}`;

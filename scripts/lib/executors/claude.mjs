@@ -7,6 +7,10 @@ export function buildClaudeArgs({ job = {}, options = {}, cwd = process.cwd() })
   const args = ['--print', '--output-format', 'stream-json', '--verbose', '--disable-slash-commands'];
   if (job.jobClass !== 'review' && !options.readOnly && options.approveAll) args.push('--dangerously-skip-permissions');
   else args.push('--permission-mode', 'plan', '--tools', 'Read,Glob,Grep');
+  // Lean by default: a worker inherits none of the host's MCP servers, user plugins or user-level
+  // instructions (a trivial task loaded ~126K tokens of tool definitions before this). Project and local
+  // settings, including the project's CLAUDE.md/AGENTS.md, still apply. `startup: "full"` opts out.
+  if (options.startup !== 'full') args.push('--strict-mcp-config', '--setting-sources', 'project,local', '--exclude-dynamic-system-prompt-sections');
   if (options.model) args.push('--model', options.model);
   if (options.effort) args.push('--effort', options.effort);
   if (options.agent) args.push('--agent', options.agent);

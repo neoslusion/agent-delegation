@@ -11,6 +11,7 @@ import { createJobRecord } from '../scripts/lib/tracked-jobs.mjs';
 import { createSupervisorRecord, saveSupervisor } from '../scripts/lib/supervisor-state.mjs';
 import { createTaskContext, reviseTaskContext, readTaskContext } from '../scripts/lib/task-context.mjs';
 import { appendTaskEvent, readTaskEvents, pendingNotifications } from '../scripts/lib/task-events.mjs';
+import { finalReport } from '../scripts/lib/task-view.mjs';
 
 const fake = join(import.meta.dirname, 'fixtures', 'fake-executor.mjs');
 const runner = join(import.meta.dirname, '..', 'scripts', 'agent-runner.mjs');
@@ -49,6 +50,20 @@ test('detached delegation returns a receipt, wait timeout leaves work active, an
   assert.equal(readTaskEvents(c.root, id)[0].type, 'task.queued');
   const again = await command(c, ['wait', id, '--timeout-ms', '0', '--json']);
   assert.deepEqual(again.json().task.result, finished.json().task.result);
+});
+
+test('a task receipt says when the worker cannot write, and is silent when it can', async () => {
+  const c = fixture();
+  const readOnly = await command(c, ['delegate', '--executor', 'claude', '--json', 'implement it']);
+  assert.equal(readOnly.code, 0, readOnly.error);
+  assert.equal(readOnly.json().write, false);
+  assert.match(readOnly.json().notice, /Read-only run.*approveAll/);
+  const text = await command(c, ['delegate', '--executor', 'claude', 'implement it too']);
+  assert.match(text.text, /Read-only run/);
+  const writable = await command(c, ['delegate', '--executor', 'claude', '--approve-all', '--json', 'implement it again']);
+  assert.equal(writable.json().write, true);
+  assert.equal(writable.json().notice, undefined);
+  for (const id of [readOnly.json().taskId, writable.json().taskId]) await command(c, ['wait', id, '--timeout-ms', '10000']);
 });
 
 test('a concurrent retry launches once; changing the assignment under its request ID fails', async () => {
@@ -270,4 +285,92 @@ test('wait --wake returns when the parent must act, not on a polling budget', as
   const conflicting = await command(c, ['wait', 'finishing', '--wake', '--timeout-ms', '10']);
   assert.equal(conflicting.code, 1);
   assert.match(conflicting.error, /omit --timeout-ms/);
+});
+
+test('one wait --wake covers a batch: all finished, any needing the parent, or the first with --any', async () => {
+  const c = fixture();
+  const running = (id, extra = {}) => upsertJob(c.root, createJobRecord({ executor: 'opencode', kind: 'task', request: 'fixture', workspaceRoot: c.cwd, sessionId: 'parent', overrides: { id, status: 'running', workerPid: process.pid, ...extra } }));
+  const finish = (id, delay) => setTimeout(() => { mutateJob(c.root, id, job => ({ ...job, status: 'completed' })); appendTaskEvent(c.root, id, 'task.completed', {}); }, delay);
+  running('w1'); running('w2');
+  finish('w1', 100); finish('w2', 400);
+  const started = Date.now();
+  const all = await command(c, ['wait', 'w1', 'w2', '--wake', '--json']);
+  assert.equal(all.code, 0, all.error);
+  assert.ok(Date.now() - started >= 350, 'the batch wake waits for the last task');
+  assert.deepEqual(all.json().tasks.map(task => [task.taskId, task.status]), [['w1', 'completed'], ['w2', 'completed']]);
+  assert.equal(all.json().allReady, true);
+  assert.equal(all.json().tasks[0].task, undefined, 'entries stay compact');
+
+  running('slow'); running('asks');
+  appendTaskEvent(c.root, 'asks', 'task.input_required', { questions: ['which file?'] });
+  const urgent = await command(c, ['wait', 'slow', 'asks', '--wake', '--json']);
+  assert.equal(urgent.code, 1);
+  assert.equal(urgent.json().allReady, false);
+  assert.deepEqual(urgent.json().tasks.map(task => [task.taskId, task.pending === true, task.attentionRequired === true]), [['slow', true, false], ['asks', false, true]]);
+
+  running('fast'); finish('fast', 50);
+  const first = await command(c, ['wait', 'slow', 'fast', '--wake', '--any', '--json']);
+  assert.deepEqual(first.json().tasks.map(task => task.status), ['running', 'completed']);
+  assert.equal((await command(c, ['wait', 'w1', 'w2'])).code, 1, 'a batch needs --wake');
+  assert.equal((await command(c, ['wait', 'w1', 'missing', '--wake'])).code, 1, 'an unknown ID fails up front');
+});
+
+test('finalReport keeps only the report after the last heading, else the last 1500 chars', () => {
+  const narrated = 'x'.repeat(3000) + '\n## Report\n- a.mjs changed';
+  assert.equal(finalReport(narrated), '## Report\n- a.mjs changed');
+  const plain = 'n'.repeat(500) + 't'.repeat(1500);
+  assert.equal(finalReport(plain), plain.slice(-1500));
+  assert.equal(finalReport('## Report\n' + 'z'.repeat(3000)).length, 2500);
+});
+
+test('tasks ID --brief is one compact read with checks, failures, changed files and the final report', async () => {
+  const c = fixture();
+  completed(c, 'brief-task', 'parent', {
+    role: 'executor', model: 'worker-model', status: 'completed',
+    result: { status: 'completed', response: 'y'.repeat(3000) + '\n## Report\n- a.mjs changed', changedFiles: [join(c.cwd, 'a.mjs'), 'a.mjs'] },
+    checkResults: [
+      { command: 'npm test', exitCode: 0, timedOut: false, durationMs: 1234, tail: '' },
+      { command: 'npm run lint', exitCode: 1, timedOut: false, durationMs: 567, tail: 'stack', failures: ['✖ some test name'] },
+    ],
+  });
+  const briefText = await command(c, ['tasks', 'brief-task', '--brief']);
+  assert.equal(briefText.code, 0, briefText.error);
+  assert.match(briefText.text, /brief-task\s+completed/);
+  assert.match(briefText.text, /Role: executor \| Executor\/model: claude\/worker-model/);
+  assert.match(briefText.text, /PASS npm test \(1\.2s\)/);
+  assert.match(briefText.text, /FAIL npm run lint \(0\.6s\)/);
+  assert.match(briefText.text, /✖ some test name/);
+  assert.doesNotMatch(briefText.text, /^y{100}/m);
+  assert.match(briefText.text, /## Report\n- a.mjs changed/);
+  assert.equal(briefText.text.match(/a\.mjs/g).length, 2);
+
+  const detail = await command(c, ['tasks', 'brief-task']);
+  assert.match(detail.text, /check FAIL npm run lint/);
+  assert.match(detail.text, /✖ some test name/);
+
+  const json = await command(c, ['tasks', 'brief-task', '--brief', '--json']);
+  assert.equal(json.code, 0, json.error);
+  const brief = json.json();
+  assert.equal(brief.id, 'brief-task');
+  assert.equal(brief.model, 'worker-model');
+  assert.deepEqual(brief.changedFiles, ['a.mjs']);
+  assert.deepEqual(brief.checks.map(check => check.status), ['PASS', 'FAIL']);
+  assert.deepEqual(brief.checks[1].failures, ['✖ some test name']);
+  assert.equal(brief.finalReport, '## Report\n- a.mjs changed');
+});
+
+test('tasks ID --brief does not double the provider prefix in Executor/model', async () => {
+  const c = fixture();
+  completed(c, 'brief-prefix-task', 'parent', { executor: 'opencode', role: 'worker', model: 'opencode/hy4-flash-free' });
+  const briefText = await command(c, ['tasks', 'brief-prefix-task', '--brief']);
+  assert.equal(briefText.code, 0, briefText.error);
+  assert.match(briefText.text, /Executor\/model: opencode\/hy4-flash-free/);
+  assert.doesNotMatch(briefText.text, /opencode\/opencode\//);
+});
+
+test('tasks --brief requires a task ID', async () => {
+  const c = fixture();
+  const result = await command(c, ['tasks', '--brief']);
+  assert.equal(result.code, 1);
+  assert.match(result.error, /--brief requires a task ID/);
 });

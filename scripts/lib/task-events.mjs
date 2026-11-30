@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { writeJsonAtomic, ensureDir } from './fs.mjs';
 import { isoNow } from './state.mjs';
 import { artifactId, withArtifactLock } from './artifact-store.mjs';
+import { withLock } from './lock.mjs';
 
 const directory = (root, id) => join(root, 'events', artifactId(id));
 const IMPORTANT = new Set(['task.completed', 'task.failed', 'task.cancelled', 'task.input_required', 'permission.denied', 'monitor.result']);
@@ -17,18 +18,25 @@ export function readTaskEvents(root, id, after = 0) {
     .map(name => JSON.parse(readFileSync(join(directory(root, id), name), 'utf8')));
 }
 
-export function appendTaskEvent(root, id, type, data = {}) {
+export function appendTaskEvent(root, id, type, data = {}, fs) {
   if (!/^[a-z]+\.[a-z_]+$/.test(type)) throw new Error('Invalid task event type');
   // Keep provider token streams out of durable orchestration events.
   const encoded = JSON.stringify(data);
   if (Buffer.byteLength(encoded) > 64 * 1024) throw new Error('Task event exceeds 64 KiB');
-  return withArtifactLock(directory(root, id), () => {
-    const names = readdirSync(directory(root, id)).filter(name => /^\d+\.json$/.test(name));
+  const dir = directory(root, id);
+  const write = () => {
+    const names = readdirSync(dir).filter(name => /^\d+\.json$/.test(name));
     const sequence = Math.max(0, ...names.map(name => Number(name.slice(0, -5)))) + 1;
     const event = { version: 1, taskId: id, sequence, type, createdAt: isoNow(), data };
-    writeJsonAtomic(join(directory(root, id), `${sequence}.json`), event);
+    writeJsonAtomic(join(dir, `${sequence}.json`), event);
     return event;
-  });
+  };
+  if (fs) {
+    // Test seam: route the event lock through an injectable filesystem.
+    ensureDir(dir);
+    return withLock(join(dir, '.lock'), write, fs);
+  }
+  return withArtifactLock(dir, write);
 }
 
 export async function waitTaskEvents(root, id, after = 0, timeoutMs = 60_000) {

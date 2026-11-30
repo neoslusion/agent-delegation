@@ -172,7 +172,7 @@ async function runExecutor({ root, cwd, env, config, role, kind, prompt, context
   const route = resolveCliRoute(config, role);
   const executor = get(route.executor, route.integration);
   const readOnly = kind === 'review' || route.readOnly === true || options.readOnly === true;
-  prompt = [route.instructions, context ? contextPrompt(root, context) : null, `Assignment:\n${prompt}`].filter(Boolean).join('\n\n');
+  prompt = [route.instructions, context ? contextPrompt(root, context, { assignment: prompt }) : null, `Assignment:\n${prompt}`].filter(Boolean).join('\n\n');
   const job = createJobRecord({
     executor: route.executor,
     kind,

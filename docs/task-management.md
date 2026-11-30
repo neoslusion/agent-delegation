@@ -2,6 +2,18 @@
 
 The plugin keeps the coding host in charge of the conversation. These commands inspect and recover its external workers; they do not add another reasoning harness.
 
+## Runner-enforced acceptance checks
+
+Pass the project's acceptance commands at dispatch with repeatable `--check "CMD"` (or MCP `delegate_task` / `task_follow_up` `checks`). After a worker reports `completed`, the runner itself runs each command in order using the job's working directory and environment, with a per-command budget of 600000 ms that `--check-timeout-ms N` overrides. It records `checkResults` (command, exit code, timeout, duration and the last 40 lines / 4000 characters of output) on the task and emits `task.checking`; any nonzero exit or timeout marks the task `failed` with `check failed: <command> (exit N)` while keeping the worker's response and changed files readable. A worker that reported `failed` or was cancelled skips the checks. `tasks ID` prints one `check PASS|FAIL <command>` line per result, compact MCP views include `checks` and `checkResults`, and batch `wait --wake` entries carry `checkFailed: true`. Follow-ups inherit the previous task's checks unless new `--check` values are supplied.
+
+```sh
+node scripts/agent-runner.mjs delegate "Fix the parser" --check "npm test" --check "npm run lint" --check-timeout-ms 300000 --session-id PARENT --json
+```
+
+`tasks ID --brief [--json]` gives one compact read: identity, `PASS|FAIL <command> (<duration>s)` checks with their `failures`, deduplicated relative `changedFiles` and the worker's final report (from the last heading onward, capped at 2500 chars) instead of the full narration; MCP compact `task_status` uses the same final-report extraction. Failed checks also record `failures`: up to 20 de-duplicated marker lines (node:test, pytest or `Error:`) scanned from the whole output, each capped at 300 chars, so the failing test name stays visible even when the 40-line tail holds only a stack trace.
+
+MCP `delegate_task` and `task_follow_up` accept `timeoutMs` (1–2147000000 ms, default 1800000) to raise the executor time limit for long builds or test suites; the CLI equivalent is `--timeout-ms` on `delegate` and `follow-up`.
+
 ## Recover an interrupted attempt
 
 ```sh
@@ -30,6 +42,7 @@ Without `--probe`, this checks executable discovery and lists configured roles. 
 | --- | --- | --- |
 | Codex | App Server initialization, `account/read` without forced token refresh, paginated `model/list`, supported reasoning efforts. | An account record and model catalog do not verify that inference is permitted. Alternative providers can report no OpenAI auth requirement without validating their credential chain. |
 | Claude | Official Agent SDK initialization, `supportedModels()` and sanitized authentication-source information, with an empty input stream. | Authentication validity and model access remain unknown until an actual task succeeds. |
+| OpenCode | Bounded version probe and `opencode models` catalog listing; `providers --executor opencode --model ID --probe` reports `modelListed`. | Catalog presence does not verify provider authentication or free-tier availability; a cold catalog refresh can exceed the default 10 s timeout (raise `--timeout-ms`). |
 | Antigravity ACP | Paired executable discovery and ACP v1 initialization. | Login, session modes, advertised account models, and completed tasks remain unverified. |
 | Antigravity CLI | Bounded version probe. | CLI startup does not validate authentication or discover account models. |
 

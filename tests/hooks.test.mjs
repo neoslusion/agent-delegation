@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeTempDir } from '../scripts/lib/fs.mjs';
@@ -12,10 +12,12 @@ const PLUGIN_ROOT = join(import.meta.dirname, '..');
 const FAKE_AGY = join(PLUGIN_ROOT, 'tests', 'fixtures', 'fake-agy', 'fake-agy.mjs');
 
 function runHook(script, args, payload, env = {}) {
+  const base = { ...process.env };
+  delete base.CLAUDE_PID; // never inherit a real host PID into a fixture
   const res = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts', script), ...args], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
-    env: { ...process.env, AGY_USE_BROKER: 'false', ...env },
+    env: { ...base, AGY_USE_BROKER: 'false', ...env },
     windowsHide: true,
   });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
@@ -191,4 +193,33 @@ test('stop gate fails open on timeout', async () => {
   });
   assert.equal(res.status, 0);
   assert.equal(res.stdout, '');
+});
+
+test('notification hook records the live host session when CLAUDE_PID is set', () => {
+  const { dir } = makeRoot();
+  const env = { CLAUDE_PID: '778899', CLAUDE_PLUGIN_DATA: dir };
+  for (const event of ['SessionStart', 'UserPromptSubmit']) {
+    const res = runHook('delegation-notifications-hook.mjs', [], { hook_event_name: event, session_id: 'live-hook-id', cwd: dir }, env);
+    assert.equal(res.status, 0, res.stderr);
+  }
+  const record = JSON.parse(readFileSync(join(dir, 'host-sessions', '778899.json'), 'utf8'));
+  assert.equal(record.sessionId, 'live-hook-id');
+  assert.ok(record.updatedAt);
+});
+
+test('notification hook writes no host session without CLAUDE_PID', () => {
+  const { dir } = makeRoot();
+  const res = runHook('delegation-notifications-hook.mjs', [], { hook_event_name: 'SessionStart', session_id: 'live-hook-id', cwd: dir }, { CLAUDE_PLUGIN_DATA: dir });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(existsSync(join(dir, 'host-sessions')), false);
+});
+
+test('notification hook never records a host session for workers or subagents', () => {
+  const { dir } = makeRoot();
+  const env = { CLAUDE_PID: '778900', CLAUDE_PLUGIN_DATA: dir };
+  const worker = runHook('delegation-notifications-hook.mjs', [], { hook_event_name: 'SessionStart', session_id: 'worker-id', cwd: dir }, { ...env, AGENT_DELEGATION_WORKER: '1' });
+  assert.equal(worker.status, 0, worker.stderr);
+  const subagent = runHook('delegation-notifications-hook.mjs', [], { hook_event_name: 'SessionStart', session_id: 'subagent-id', cwd: dir, parent_session_id: 'parent-id' }, env);
+  assert.equal(subagent.status, 0, subagent.stderr);
+  assert.equal(existsSync(join(dir, 'host-sessions')), false);
 });
