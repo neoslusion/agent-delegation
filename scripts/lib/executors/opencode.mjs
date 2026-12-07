@@ -199,4 +199,4 @@ export async function runTask({ job = {}, prompt, options = {}, onProgress = () 
   }
 }
 
-export const opencodeExecutor = { id: 'opencode', binary: 'opencode', integrations: ['cli'], preflight: opts => cliPreflight('opencode', opts), runTask, collectContext, cancel: terminateProcess };
+export const opencodeExecutor = { id: 'opencode', binary: 'opencode', integrations: ['cli', 'acp'], preflight: opts => cliPreflight('opencode', opts), runTask, collectContext, cancel: terminateProcess };

@@ -1,4 +1,4 @@
-import type { On } from 'claude-code';
+import type { AgentInfo, On } from 'claude-code';
 import type { Engine } from 'claude-code/testing';
 import { expect, mock, test } from 'claude-code/testing';
 import { register } from './index';
@@ -56,7 +56,7 @@ const file = (ws: string, rec: JobRec, mtimeMs = BASE): JobFile => {
 
 const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false });
 
-function setup(on: On, files: JobFile[], bottom?: On, events: Record<string, string> = {}): { clock: Clock } {
+function setup(on: On, files: JobFile[], bottom?: boolean, events: Record<string, string> = {}): { clock: Clock } {
   const clock = mock.clock(on, { now: BASE });
 
   on('session.start', (_, e) => ({ cwd: e.cwd }));
@@ -83,8 +83,8 @@ function setup(on: On, files: JobFile[], bottom?: On, events: Record<string, str
           })),
       };
     }
-    if (path.startsWith(`${ROOT}/events/`)) {
-      const id = path.slice(`${ROOT}/events/`.length);
+    if (path.startsWith(`${ROOT}/state/`) && path.includes('/events/')) {
+      const id = path.split('/events/')[1] ?? '';
       return {
         value: id in events
           ? [{ name: '1.json', kind: 'file' as const, size: 80, mtimeMs: BASE, isLink: false }]
@@ -95,8 +95,8 @@ function setup(on: On, files: JobFile[], bottom?: On, events: Record<string, str
   });
   on('fs.read', (_, e) => {
     const path = e.path.replace(/\\/g, '/');
-    if (path.startsWith(`${ROOT}/events/`)) {
-      const id = path.slice(`${ROOT}/events/`.length).replace(/\/1\.json$/, '');
+    if (path.startsWith(`${ROOT}/state/`) && path.includes('/events/')) {
+      const id = (path.split('/events/')[1] ?? '').replace(/\/1\.json$/, '');
       return { value: JSON.stringify({ version: 1, taskId: id, sequence: 1, type: 'task.update', createdAt: events[id] }) };
     }
     return { value: files.find(entry => entry.path === path)?.text ?? '' };
@@ -507,10 +507,10 @@ test('the single module registers one band hook and no catch-all matchers', asyn
     seen.push({ event, matcher });
     return { catch() {} };
   };
-  register(fakeOn as never);
+  register(fakeOn as never, {});
 
   expect(seen.map(entry => entry.event)).toEqual([
-    'prompt.submit', 'command.run', 'session.start', 'ui.render',
+    'prompt.submit', 'command.run', 'session.start', 'agent.spawn', 'turn.complete', 'ui.render',
   ]);
   expect(seen.filter(entry => entry.event === 'session.start')).toHaveLength(1);
   expect(seen.filter(entry => entry.event === 'ui.render')).toHaveLength(1);
@@ -524,6 +524,30 @@ test('the single module registers one band hook and no catch-all matchers', asyn
   // The two other source files export plain functions, not hooks modules.
   expect((modelParts as Record<string, unknown>).register).toBeUndefined();
   expect((workerParts as Record<string, unknown>).register).toBeUndefined();
+});
+
+test('native agents share the panel with external workers and leave when their turn ends', async ($, on) => {
+  const { clock } = setup(on, [file('project', job({ id: 'task-external' }))]);
+  const scout: AgentInfo = {
+    id: 'scout-id', type: 'Explore', description: 'Inspect startup code', label: 'Reading files',
+    kind: 'local_agent', status: 'running', taskStatus: 'running',
+    model: 'sonnet', startTime: BASE, cwd: 'C:/repos/gemini-plugin-cc',
+    tokenCount: 0, tokenSamples: [], hasRow: true,
+  };
+  const agents = [scout, { ...scout, id: 'ended', description: 'Old work', status: 'completed' as const }];
+  on('agent.list', () => ({ value: agents }));
+  await start($);
+  const ui = await mountBand($);
+  await firstTick(clock);
+  expect((await header(ui))?.text).toContain('2 running');
+  const rows = await buttons(ui);
+  expect(rows.find(row => row.key === 'task:native:scout-id')?.text).toContain('native');
+  expect(rows.some(row => row.key === 'task:task-external')).toBe(true);
+  expect(rows.some(row => row.key === 'task:native:ended')).toBe(false);
+  scout.status = 'completed';
+  await clock.advance(2000);
+  expect((await header(ui))?.text).toContain('1 running');
+  expect((await buttons(ui)).some(row => row.key === 'task:native:scout-id')).toBe(false);
 });
 
 // ---- colour, border and stall ----------------------------------------------

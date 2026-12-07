@@ -19,8 +19,6 @@ Approval policy (checked before running):
 - Otherwise, ask the user once (AskUserQuestion) whether agy may act autonomously
   for this task. If yes, append `--approve-all` to the command. If no, run without it —
   permission-denied output will include a hint.
-- Note: approval is auto-granted when this Claude session runs in bypassPermissions
-  mode or Claude settings set `permissions.defaultMode: bypassPermissions`.
 
 Execution:
 ```bash
@@ -28,5 +26,3 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" task "$ARGUMENTS"
 ```
 
 Return the command stdout verbatim. If non-zero exit, report error and stop.
-
-Note: `--background` and `--wait` flags removed. Harness manages background execution via `run_in_background: true` on Bash calls when needed.

@@ -7,8 +7,4 @@ allowed-tools: Bash(node:*)
 
 !`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" result "$ARGUMENTS"`
 
-Return the command output above verbatim. Do not paraphrase, summarize, or condense it.
-
-Preserve every detail as reported: job id and status, verdict, findings in severity
-order, file paths and line numbers, error or parse messages, and next steps. A job id
-or unambiguous prefix is required.
+Return the command output above verbatim.

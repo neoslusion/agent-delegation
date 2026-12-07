@@ -12,7 +12,7 @@ export function processState(pid) {
 }
 
 export function diagnoseTask(task, records, probe = processState) {
-  const processes = [...new Set([task.pid, task.workerPid].filter(pid => Number.isSafeInteger(pid) && pid > 0))]
+  const processes = [...new Set([task.pid, task.workerPid, task.checkPid].filter(pid => Number.isSafeInteger(pid) && pid > 0))]
     .map(pid => ({ pid, state: probe(pid) }));
   const activeChildren = records.filter(child => child.supervisorId === task.id && !TERMINAL_TASKS.has(child.status));
   const terminal = TERMINAL_TASKS.has(task.status);

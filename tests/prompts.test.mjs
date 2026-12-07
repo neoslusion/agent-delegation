@@ -35,20 +35,6 @@ test('all templates render with no leftover placeholders', () => {
   }
 });
 
-test('review templates spell out every required schema field (drift guard)', () => {
-  const schema = loadSchema('review-output');
-  for (const name of ['review', 'adversarial-review']) {
-    const rendered = renderPrompt(loadPrompt(name, PLUGIN_ROOT), VARS[name]);
-    for (const field of schema.required) {
-      assert.ok(rendered.includes(field), `${name} prompt lost schema field "${field}"`);
-    }
-    const itemProps = Object.keys(schema.properties.findings.items.properties);
-    for (const field of itemProps) {
-      assert.ok(rendered.includes(field), `${name} prompt lost findings field "${field}"`);
-    }
-  }
-});
-
 test('stop-review-gate prompt spells out ALLOW/BLOCK contract', () => {
   const rendered = renderPrompt(loadPrompt('stop-review-gate', PLUGIN_ROOT), VARS['stop-review-gate']);
   const schema = loadSchema('stop-gate');

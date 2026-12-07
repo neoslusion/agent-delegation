@@ -7,5 +7,4 @@ allowed-tools: Bash(node:*)
 
 !`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cancel "$ARGUMENTS"`
 
-Return the command output above verbatim. A job id or unambiguous prefix is required;
-only running or queued jobs can be cancelled.
+Return the command output above verbatim.

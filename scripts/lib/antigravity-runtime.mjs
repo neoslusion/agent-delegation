@@ -59,7 +59,9 @@ export function selectWindowsDistribution(manifest, arch = process.arch, platfor
   if (!distribution || distribution.cmd !== `./${SERVER}` || (distribution.args?.length ?? 0) !== 0) throw new Error(`Unsupported ACP launch configuration for ${target}`);
   const archive = new URL(distribution.archive);
   if (archive.protocol !== 'https:' || archive.hostname !== 'dl.google.com' || archive.port || archive.username || archive.password || !archive.pathname.startsWith('/agy-extensions/releases/windows/') || !archive.pathname.endsWith('.zip') || archive.search || archive.hash) throw new Error('ACP archive must be an official Google Windows download');
-  return { version: manifest.version, target, archive: archive.href, server: SERVER, helper: HELPER };
+  const sha256 = distribution.sha256;
+  if (sha256 !== undefined && (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256))) throw new Error('Invalid ACP registry SHA-256');
+  return { version: manifest.version, target, archive: archive.href, server: SERVER, helper: HELPER, ...(sha256 ? { sha256: sha256.toLowerCase() } : {}) };
 }
 
 const EXTRACT_SCRIPT = String.raw`
@@ -148,6 +150,8 @@ export async function installAntigravityRuntime({ cwd = process.cwd(), env = pro
     } });
     await pipeline(Readable.fromWeb(download.body), audit, createWriteStream(archive, { flags: 'wx' }));
     if (!size) throw new Error('ACP archive is empty');
+    const sha256 = hash.digest('hex');
+    if (distribution.sha256 && sha256 !== distribution.sha256) throw new Error('ACP archive SHA-256 does not match the registry');
     await extract(archive, unpacked);
     const unpackedBinary = findPair(unpacked);
     const installName = `${distribution.version}-${distribution.target}-${staging.split(/[\\/]/).at(-1).slice('.install-'.length)}`;
@@ -156,7 +160,7 @@ export async function installAntigravityRuntime({ cwd = process.cwd(), env = pro
     const binaryRelative = relative(unpacked, unpackedBinary);
     renameSync(unpacked, installedDirectory);
     const binary = join(installedDirectory, binaryRelative);
-    const metadata = { version: distribution.version, target: distribution.target, binary: relative(root, binary), archive: distribution.archive, sha256: hash.digest('hex'), archiveBytes: size, installedAt: new Date().toISOString() };
+    const metadata = { version: distribution.version, target: distribution.target, binary: relative(root, binary), archive: distribution.archive, sha256, archiveBytes: size, installedAt: new Date().toISOString() };
     const marker = join(root, `.current-${process.pid}.json`);
     writeFileSync(marker, JSON.stringify(metadata, null, 2) + '\n', { flag: 'wx' });
     renameSync(marker, join(root, 'current.json'));

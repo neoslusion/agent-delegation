@@ -4,14 +4,6 @@ Terminal-first orchestration for your installed **OpenCode**, **Codex**, **Claud
 
 This extends the original agy plugin. Existing `/agy:*` commands and their installer remain available; see [legacy documentation](docs/legacy-agy.md). The repository and local marketplace keep the historical `agy-plugin-cc` name so existing installs keep resolving; the installable plugin and package are `agent-delegation`.
 
-## Why use it
-
-- **The host stays in charge.** Codex or Claude Code owns the conversation, integration and final acceptance. Delegation is bounded help, not a second reasoning harness.
-- **Work stays observable.** Every dispatch has a task ID, event stream, pinned context and stable retry identity. `tasks`, `watch` and `wait` work across hosts.
-- **Providers are replaceable.** Roles select native agents or external CLIs. A same-provider follow-up keeps its native session; a provider switch builds an explicit portable handoff.
-- **Writers are isolated when it matters.** Supervisor mode adds per-step Git worktrees, typed results, independent review and configured checks before central integration.
-- **Claims are not evidence.** The parent inspects the diff and runs the checks; advisor or reviewer approval is input, not acceptance.
-
 ## Quick start
 
 Requirements: Node.js **22.18+** (or 24+), a supported host, and whichever executor CLIs you intend to use. Authenticate each CLI normally before delegation. Only installed executors you select are required.
@@ -24,6 +16,8 @@ node scripts/dev/install-delegation.mjs codex    # or claude, or both
 ```
 
 The installer packages a self-contained `plugins/agent-delegation` directory, registers this checkout as a local marketplace and installs the plugin. It does not replace your existing agy plugin or select the host's model. Start a new session after installation.
+
+In interactive Claude Code, the plugin's **Delegation workers** panel appears above the prompt when work is active. It shows native Claude subagents alongside external CLI and ACP workers for the same session. Select a row to see its details. The panel ships with the plugin. For a one-session preview from this checkout, run `npm run package` followed by `claude --plugin-dir ./plugins/agent-delegation`.
 
 Configure the project once:
 
@@ -63,10 +57,12 @@ Other local coding harnesses can invoke the runner or load the skill if they sup
 | OpenCode | `opencode run --format json` | none | Starter executor; no schema-constrained output. |
 | agy | headless `stream-json` | Antigravity ACP | Opt-in; consumer-plan policy warning and a separate ACP runtime. |
 
+All four providers also expose an opt-in `acp` route through a shared client. See [ACP workers](docs/acp-workers.md) for bridge setup and validation.
+
 CLI routes resume through provider session IDs and cancel by terminating the worker process. Rich
 routes add protocol-level controls and permission handling. Read
-[provider compatibility](docs/provider-compatibility.md) for the full capability matrix, event
-contracts and fixture-refresh steps, and [ACP setup](docs/antigravity-acp-setup.md) for the
+[provider compatibility](docs/provider-compatibility.md) for discovery and fixture-refresh
+steps, and [ACP setup](docs/antigravity-acp-setup.md) for the
 Antigravity runtime.
 
 ## Configure
@@ -119,11 +115,9 @@ coding agents. Use it only with a Gemini API key or Enterprise login.
 - [Configuration](docs/configuration.md): roles, executors, transports, advisors, `start` and direct runner commands.
 - [Supervisor mode](docs/supervisor.md): worktrees, typed evidence, review, integration, resume and `verifyCommands`.
 - [Task management](docs/task-management.md): provider probes, `doctor` and interrupted-attempt repair.
-- [Provider coordination](docs/provider-coordination.md): context revisions, events, controls, hooks and monitoring.
-- [Provider compatibility](docs/provider-compatibility.md): route matrix, event contracts and recorded fixtures.
+- [Provider compatibility](docs/provider-compatibility.md) covers runtime discovery and recorded fixtures.
 - [Security and trust boundaries](docs/security.md): executable configuration, prompt injection, local state and policy.
 - [ACP setup](docs/antigravity-acp-setup.md): managed Antigravity runtime discovery and installation.
-- [Orchestration validation](docs/orchestration-validation.md): what live host and prompt tests established.
 - [Legacy agy documentation](docs/legacy-agy.md): the original `/agy:*` commands and installer.
 
 ## Development
@@ -134,9 +128,10 @@ npm run check:versions
 npm run package
 ```
 
-The default suite uses fixture executors and recorded provider streams. Set `AGENT_LIVE_TESTS=1`
-before `npm test` to include authenticated CLI smoke tests; these make model requests.
-`AGENT_LIVE_CODEX_MODEL` and `AGENT_LIVE_CLAUDE_MODEL` select models for those tests without
-changing your CLI configuration. Set `AGENT_INSTALL_TESTS=1` to test both installers in temporary
-host configuration directories. Packaging copies shared runtime files into the plugin; generated
-copies are gitignored and must be rebuilt after source changes.
+`npm test` runs the packaged plugin end to end through MCP in a disposable directory with a fixture
+provider. It checks dispatch, verification, result delivery and retries. Run `npm run test:regression`
+for the retained developer checks. Set `AGENT_LIVE_TESTS=1` and run `npm run test:e2e:live` for the
+authenticated workflows, which make model requests. `AGENT_LIVE_CODEX_MODEL` and
+`AGENT_LIVE_CLAUDE_MODEL` select models for those runs. Set `AGENT_INSTALL_TESTS=1` with
+`test:regression` to test installers in temporary host configuration directories. Packaging copies
+shared runtime files into the plugin. Generated copies are gitignored.

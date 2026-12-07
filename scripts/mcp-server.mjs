@@ -43,6 +43,7 @@ const TASK_ID = string('Task ID returned by delegate_task or task_follow_up.');
 const ROUTE = {
   role: string('Configured role such as planner, advisor, executor or reviewer. It selects the executor, model options and role contract.'),
   executor: { type: 'string', enum: ['opencode', 'codex', 'claude', 'agy'], description: "Override the role's executor." },
+  integration: { type: 'string', enum: ['cli', 'acp', 'app-server', 'agent-sdk'], description: 'Override the worker transport.' },
   model: string('Model override for the selected executor.'),
   effort: string('Reasoning effort override.'),
   requestId: string('Idempotency key for this assignment round. Reuse it only to retry the same call; retries return the existing task.'),
@@ -51,7 +52,7 @@ const ROUTE = {
 };
 const CHECKS = { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 500 }, description: 'Acceptance commands the runner itself executes after a completed worker, in order. The task fails if any command exits nonzero or times out.' };
 const option = (flag, value) => value === undefined || value === null || value === '' ? [] : [flag, String(value)];
-const routeArgs = a => [...option('--role', a.role), ...option('--executor', a.executor), ...option('--model', a.model), ...option('--effort', a.effort), ...option('--request-id', a.requestId), ...(a.approveAll === true ? ['--approve-all'] : []), ...option('--timeout-ms', a.timeoutMs), ...(a.checks ?? []).flatMap(check => ['--check', check])];
+const routeArgs = a => [...option('--role', a.role), ...option('--executor', a.executor), ...option('--integration', a.integration), ...option('--model', a.model), ...option('--effort', a.effort), ...option('--request-id', a.requestId), ...(a.approveAll === true ? ['--approve-all'] : []), ...option('--timeout-ms', a.timeoutMs), ...(a.checks ?? []).flatMap(check => ['--check', check])];
 const annotations = (readOnlyHint, destructiveHint, idempotentHint) => ({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint: !readOnlyHint });
 
 const TOOLS = [

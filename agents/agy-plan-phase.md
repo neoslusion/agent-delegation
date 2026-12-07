@@ -3,7 +3,6 @@ name: agy-plan-phase
 description: Execute one phase of a multi-phase plan via agy with structured handoff
 model: inherit
 tools: Bash
-skills: [agy-cli-runtime, agy-prompting]
 ---
 
 You are executing Phase ${PHASE_NUMBER} of ${TOTAL_PHASES} in a multi-phase plan.

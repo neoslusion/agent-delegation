@@ -37,7 +37,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     sessionId = params.threadId ?? sessionId; reply(id, { thread: { id: sessionId } });
   } else if (method === 'session/new' || method === 'session/resume') {
     sessionId = params.sessionId ?? sessionId;
-    reply(id, { sessionId, modes: { availableModes: scenario.noModes ? [] : [{ id: 'plan' }, { id: 'yolo' }] }, configOptions: [{ id: 'model', options: [{ value: 'fixture-model' }] }] });
+    const modes = scenario.noModes ? [] : (scenario.modes ?? ['plan', 'yolo']);
+    reply(id, { sessionId, modes: { availableModes: modes.map(id => ({ id })) }, configOptions: [{ id: 'model', options: [{ value: 'fixture-model' }] }] });
   } else if (method === 'session/set_mode' || method === 'session/set_config_option') reply(id, {});
   else if (method === 'turn/start' || method === 'session/prompt') {
     pendingPrompt = id;

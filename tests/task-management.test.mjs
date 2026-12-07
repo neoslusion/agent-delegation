@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -318,7 +318,6 @@ test('runner checks: a failed or cancelled worker skips the checks', async () =>
 
 test('runner checks: cancellation during a running check is not overwritten by the final patch', async () => {
   const c = fixture(), id = 'check-cancel';
-  // spawnSync blocks this thread's timers, so the check's own child process performs the cancellation.
   const stateUrl = new URL('../scripts/lib/state.mjs', import.meta.url).href;
   const canceller = join(c.cwd, 'cancel-during-check.mjs');
   writeFileSync(canceller, [
@@ -357,4 +356,46 @@ test('delegate --check is repeatable, validates bounds, and follow-ups inherit c
   assert.deepEqual(readJobFile(c.root, replaced.json().taskId).checks, [nodeCheck('process.exit(0)')]);
   assert.match((await command(ctx, ['delegate', 'too many', '--executor', 'claude', ...Array.from({ length: 9 }, () => ['--check', 'x']).flat(), '--json'])).error, /At most 8/);
   assert.match((await command(ctx, ['delegate', 'bad timeout', '--executor', 'claude', '--check-timeout-ms', '0', '--json'])).error, /positive integer/);
+});
+
+test('cancel stops a running acceptance command and skips remaining checks', async () => {
+  const c = fixture();
+  c.env.CLAUDE_BINARY = join(import.meta.dirname, 'fixtures/fake-executor.mjs');
+  const started = join(c.cwd, 'check-started');
+  const finished = join(c.cwd, 'check-finished');
+  const second = join(c.cwd, 'second-check');
+  writeFileSync(join(c.cwd, 'check.cjs'), `const fs = require('node:fs');
+fs.writeFileSync('check-started', '');
+setTimeout(() => fs.writeFileSync('check-finished', ''), 2000);`);
+  const launched = await command(c, ['delegate', 'work', '--executor', 'claude', '--json',
+    '--check', `"${process.execPath}" check.cjs`, '--check', nodeCheck("require('node:fs').writeFileSync('second-check','')")]);
+  assert.equal(launched.code, 0, launched.error);
+  const { taskId } = launched.json();
+  const deadline = Date.now() + 10000;
+  while (!existsSync(started) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(existsSync(started), 'check did not start');
+  const cancelled = await command(c, ['cancel', taskId]);
+  assert.equal(cancelled.code, 0, cancelled.error);
+  // Wait past the marker deadline so this also catches a surviving descendant.
+  await new Promise(resolve => setTimeout(resolve, 2200));
+  const job = readJobFile(c.root, taskId);
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.checkPid, null);
+  assert.ok(!existsSync(finished) && !existsSync(second));
+});
+
+test('retries reuse the same checks and reject changed checks or timeouts', async () => {
+  const c = fixture();
+  c.env.CLAUDE_BINARY = join(import.meta.dirname, 'fixtures/fake-executor.mjs');
+  const args = ['delegate', 'work', '--executor', 'claude', '--request-id', 'check-retry', '--json', '--wait'];
+  const first = await command(c, [...args, '--check', nodeCheck('process.exit(0)'), '--check-timeout-ms', '10000']);
+  assert.equal(first.code, 0, first.error);
+  const same = await command(c, [...args, '--check', nodeCheck('process.exit(0)'), '--check-timeout-ms', '10000']);
+  assert.equal(same.json().taskId, first.json().taskId);
+  assert.equal(same.json().created, false);
+  for (const [check, timeout] of [['process.exit(1)', '10000'], ['process.exit(0)', '20000']]) {
+    const rejected = await command(c, [...args, '--check', nodeCheck(check), '--check-timeout-ms', timeout]);
+    assert.equal(rejected.code, 1);
+    assert.match(rejected.error, /different acceptance checks or check timeout/);
+  }
 });

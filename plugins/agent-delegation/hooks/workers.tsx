@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code';
-import type { EngineInterface, RenderInput, Timer } from 'claude-code';
+import type { AgentInfo, EngineInterface, RenderInput, Timer } from 'claude-code';
 import type { WorkerTaskView, WorkersViewState } from '../types';
 
 const ACTIVE_MS = 2000;
@@ -41,26 +41,23 @@ type Job = {
 type Task = WorkerTaskView & { sessionId: string };
 
 type Scan = { tasks: Task[]; nowMs: number; active: number };
-type CacheEntry = { mtimeMs: number; updatedAt: string; task: Task | null };
+type CacheEntry = { mtimeMs: number; task: Task | null };
 type Ctx = {
   timer?: Timer;
-  interval: number;
+  polling?: boolean;
+  wake?: boolean;
   cache: Map<string, CacheEntry>;
-  active: number;
 };
 
 // A session owns one context. A fresh session (and a hot reload) resets it,
 // so an old timer or parse cache never leaks into the new one.
-let ctx: Ctx = { interval: ACTIVE_MS, cache: new Map(), active: 0 };
-const resetCtx = (): void => {
-  ctx = { interval: ACTIVE_MS, cache: new Map(), active: 0 };
-};
+let ctx: Ctx = { cache: new Map() };
 
 const joinPath = (base: string, name: string): string =>
   `${base.replace(/[\\/]+$/, '')}/${name}`;
 
 const short = (text: string, max: number): string =>
-  text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
+  max <= 0 ? '' : text.length > max ? `${text.slice(0, max - 1)}…` : text;
 
 const pad = (text: string, width: number): string => text + ' '.repeat(Math.max(0, width - text.length));
 
@@ -139,9 +136,9 @@ async function lastEventAt(
   }
 }
 
-// Hooks modules do not get CLAUDE_PLUGIN_DATA in their own process, so resolve
-// the data root exactly as register.tsx does (copied, not imported).
 async function resolveDataRoot($: EngineInterface): Promise<{ root: string; error: string }> {
+  const override = await $.env.get('AGENT_DELEGATION_DATA');
+  if (override) return { root: override, error: '' };
   const injected = await $.env.get('CLAUDE_PLUGIN_DATA');
   if (injected) return { root: injected, error: '' };
 
@@ -218,9 +215,8 @@ const stillVisible = (task: Task, sessionId: string, nowMs: number): boolean =>
   task.sessionId === sessionId
   && (task.status === 'queued' || task.status === 'running' || nowMs - task.finishedMs <= FINISHED_MS);
 
-async function scan($: EngineInterface): Promise<Scan> {
+async function scanExternal($: EngineInterface, context: Ctx): Promise<Scan> {
   const { root } = await resolveDataRoot($);
-  ctx.active = 0;
   if (!root) return { tasks: [], nowMs: 0, active: 0 };
 
   let workspaces: readonly { name: string; kind: string }[];
@@ -232,10 +228,11 @@ async function scan($: EngineInterface): Promise<Scan> {
 
   // Collect candidate paths first. With no jobs there is no need to read the
   // clock (other plugins may draw the same band without a mocked clock).
-  const candidates: { path: string; file: { name: string; kind: string; mtimeMs: number } }[] = [];
+  const candidates: { path: string; workspace: string; file: { name: string; kind: string; mtimeMs: number } }[] = [];
   for (const ws of workspaces) {
     if (ws.kind !== 'dir') continue;
-    const jobsDir = joinPath(joinPath(joinPath(root, 'state'), ws.name), 'jobs');
+    const workspace = joinPath(joinPath(root, 'state'), ws.name);
+    const jobsDir = joinPath(workspace, 'jobs');
     let files: readonly { name: string; kind: string; mtimeMs: number }[];
     try {
       files = await $.fs.list(jobsDir);
@@ -244,26 +241,28 @@ async function scan($: EngineInterface): Promise<Scan> {
     }
     for (const file of files) {
       if (file.kind === 'file' && file.name.endsWith('.json')) {
-        candidates.push({ path: joinPath(jobsDir, file.name), file });
+        candidates.push({ path: joinPath(jobsDir, file.name), workspace, file });
       }
     }
   }
   if (!candidates.length) return { tasks: [], nowMs: 0, active: 0 };
 
   const sessionId = await $.session.id();
+  const parentId = await $.env.get('AGENT_SESSION_ID') || sessionId;
   const nowMs = await $.clock.now();
   const cutoff = nowMs - DAY_MS;
   const tasks: Task[] = [];
   const live = new Set<string>();
   let parsed = 0;
 
-  for (const { path, file } of candidates) {
-    const cached = ctx.cache.get(path);
+  candidates.sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
+  for (const { path, workspace, file } of candidates) {
+    const cached = context.cache.get(path);
 
     // A stat mtime from fs.list is enough to skip the file entirely.
     if (cached && file.mtimeMs > 0 && cached.mtimeMs === file.mtimeMs) {
       live.add(path);
-      if (cached.task && stillVisible(cached.task, sessionId, nowMs)) tasks.push(cached.task);
+      if (cached.task && stillVisible(cached.task, parentId, nowMs)) tasks.push(cached.task);
       continue;
     }
     if (file.mtimeMs > 0 && file.mtimeMs < cutoff) continue;
@@ -274,7 +273,7 @@ async function scan($: EngineInterface): Promise<Scan> {
     try {
       job = JSON.parse(await $.fs.read(path)) as Job;
     } catch {
-      ctx.cache.delete(path);
+      context.cache.delete(path);
       continue;
     }
     const updatedAt = String(job.updatedAt ?? '');
@@ -286,48 +285,78 @@ async function scan($: EngineInterface): Promise<Scan> {
     if (markAt && Date.parse(markAt) < cutoff) continue;
 
     live.add(path);
-    const lastEventMs = await lastEventAt($, root, String(job.id ?? ''), nowMs);
-    const task = toTask(job, sessionId, nowMs, lastEventMs);
-    ctx.cache.set(path, { mtimeMs: file.mtimeMs, updatedAt, task });
+    const task = toTask(job, parentId, nowMs, Date.parse(updatedAt) || file.mtimeMs || nowMs);
+    if (task?.status === 'running') task.lastEventMs = await lastEventAt($, workspace, task.id, task.lastEventMs);
+    context.cache.set(path, { mtimeMs: file.mtimeMs, task });
     if (task) tasks.push(task);
   }
-  for (const key of [...ctx.cache.keys()]) if (!live.has(key)) ctx.cache.delete(key);
+  for (const key of context.cache.keys()) if (!live.has(key)) context.cache.delete(key);
 
   const active = tasks.filter(task => task.status === 'queued' || task.status === 'running').length;
-  ctx.active = active;
   return { tasks, nowMs, active };
 }
 
-// Keep polling, switching between a fast tick while work is active and a slow
-// tick that still notices new dispatches once the session is quiet.
-function schedule($: EngineInterface): void {
-  ctx.timer = $.clock.after(ctx.interval, () => {
+function nativeTask(agent: AgentInfo, nowMs: number): WorkerTaskView {
+  const status = agent.status === 'pending' ? 'queued' : 'running';
+  return {
+    id: `native:${agent.id}`, source: 'native', role: agent.type,
+    model: agent.model ? `claude/${agent.model}` : 'claude', effort: String(agent.effort ?? ''),
+    title: (agent.description || agent.name || agent.type).replace(/\s+/g, ' ').trim(),
+    status, phase: agent.status === 'waiting' ? 'waiting' : status,
+    startedMs: agent.startTime || nowMs, lastEventMs: nowMs, finishedMs: 0, workspace: agent.cwd ?? '',
+    checks: [], passed: 0, checkFailed: false, error: '', logFile: '',
+  };
+}
+
+async function listNative($: EngineInterface): Promise<AgentInfo[]> {
+  try {
+    return (await $.agent.list()).filter(agent => agent.kind === 'local_agent'
+      && ['pending', 'running', 'waiting'].includes(agent.status));
+  } catch {
+    return [];
+  }
+}
+
+function schedule($: EngineInterface, context: Ctx, delay: number): void {
+  context.timer = $.clock.after(delay, () => {
+    context.timer = undefined;
+    context.polling = true;
     void (async () => {
+      let delay = IDLE_MS;
       try {
-        const result = await scan($);
-        ctx.interval = result.active > 0 ? ACTIVE_MS : IDLE_MS;
+        const [external, native] = await Promise.all([scanExternal($, context), listNative($)]);
+        const nowMs = external.nowMs || (native.length ? await $.clock.now() : 0);
+        if (context !== ctx) return;
+        delay = external.active || native.length ? ACTIVE_MS : IDLE_MS;
         await update($, workersView, current => ({
           ...current,
-          nowMs: result.nowMs,
-          tasks: result.tasks.map(({ sessionId: _sessionId, ...view }) => view),
+          nowMs,
+          tasks: [...external.tasks.map(({ sessionId: _sessionId, ...view }) => view), ...native.map(agent => nativeTask(agent, nowMs))],
         }));
       } catch {
         // A failed poll must not stop the timer chain.
+      } finally {
+        context.polling = false;
+        const wake = context.wake;
+        context.wake = false;
+        if (context === ctx) schedule($, context, wake ? 1 : delay);
       }
-      schedule($);
     })();
   });
 }
 
-function ensureTimer($: EngineInterface): void {
-  if (!ctx.timer) schedule($);
+export function refreshWorkers($: EngineInterface): void {
+  if (ctx.polling) { ctx.wake = true; return; }
+  ctx.timer?.cancel();
+  schedule($, ctx, 1);
 }
 
 /** Called once from the module's single session.start hook. */
 export function startWorkersPolling($: EngineInterface): void {
-  resetCtx();
+  ctx.timer?.cancel();
+  ctx = { cache: new Map() };
   try {
-    ensureTimer($);
+    schedule($, ctx, ACTIVE_MS);
   } catch {
     // Timers are optional for a surface that cannot host them.
   }
@@ -356,8 +385,9 @@ export async function renderWorkers(
   const active = tasks.filter(task => task.status === 'queued' || task.status === 'running').length;
   const running = tasks.filter(task => task.status === 'running').length;
   const queued = tasks.filter(task => task.status === 'queued').length;
+  const native = tasks.filter(task => task.source === 'native').length;
   const header = active
-    ? `Delegation workers · ${running} running · ${queued} queued`
+    ? `Delegation workers · ${running} running · ${queued} queued${native ? ` · ${native} native` : ''}`
     : `Delegation workers · ${tasks.length} recently finished`;
   const failed = tasks.some(task => task.status === 'failed' || task.checkFailed);
   const borderColor = failed ? 'red' : active ? 'cyan' : 'green';
@@ -395,6 +425,8 @@ export async function renderWorkers(
     if (task.status === 'running') {
       if (task.phase === 'checking') {
         time = { text: `running checks ${fmtElapsed(nowMs - task.startedMs)}`, color: 'yellow' };
+      } else if (task.source === 'native') {
+        time = { text: 'native', dim: true };
       } else if (quiet >= 10 * 60 * 1000) {
         time = { text: `⚠ quiet ${quietText(quiet)}`, color: 'red' };
       } else if (quiet >= 3 * 60 * 1000) {
@@ -461,7 +493,10 @@ export async function renderWorkers(
     const slash = modelCell.indexOf('/');
     const provider = slash > 0 && PROVIDER_COLOR[modelCell.slice(0, slash)]
       ? modelCell.slice(0, slash + 1) : '';
-    const pieces: { text: string; cell?: Cell }[] = [
+    const pieces: { text: string; cell?: Cell }[] = fixed() > maxLine ? [
+      { text: `${row.icon.text} `, cell: row.icon },
+      { text: short([row.role.text, row.time.text, row.title].join(' · '), maxLine - 2) },
+    ] : [
       { text: pad(row.icon.text, iconW), cell: row.icon },
       { text: '  ' },
       { text: pad(short(row.role.text, roleW), roleW), cell: row.role },

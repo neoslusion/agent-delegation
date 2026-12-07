@@ -4,7 +4,7 @@ import { abortOpencodeSession, OPENCODE_ABORT_METHOD } from './executors/opencod
 // Best effort: stop the provider-side session before the local client is killed,
 // and always make the outcome visible on the task's event stream.
 export function abortTaskProviderSession(root, job, env = process.env) {
-  if (job?.executor !== 'opencode') return null;
+  if (job?.executor !== 'opencode' || (job.integration ?? 'cli') !== 'cli') return null;
   const sessionId = job.providerSessionId ?? job.conversationId ?? null;
   const outcome = sessionId
     ? abortOpencodeSession(sessionId, { binary: env.OPENCODE_BINARY ?? 'opencode', cwd: job.workspaceRoot, env })

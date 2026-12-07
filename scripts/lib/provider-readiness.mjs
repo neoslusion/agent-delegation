@@ -4,7 +4,8 @@ import { runCommand } from './process.mjs';
 import { parseArgs, rejectUnsupported } from './args.mjs';
 import { loadDelegationConfig, resolveRoute } from './delegation-config.mjs';
 import { executorCapabilities } from './executors/capabilities.mjs';
-import { findAntigravityRuntime } from './antigravity-runtime.mjs';
+import { acpLaunch } from './executors/acp-launch.mjs';
+import { ACP_INITIALIZE } from './executors/acp.mjs';
 import { RpcProcess } from './executors/rpc-process.mjs';
 
 const file = path => { try { return statSync(path).isFile(); } catch { return false; } };
@@ -64,11 +65,10 @@ export async function probeClaudeCatalog(binary, { cwd, env, timeoutMs = 10000, 
   } finally { clearTimeout(timer); abortController.abort(); wake?.(); session.close(); }
 }
 
-export async function probeAcpProtocol(binary, { cwd, env, timeoutMs = 10000 } = {}) {
-  const rpc = new RpcProcess({ binary, cwd, env, timeoutMs });
+export async function probeAcpProtocol(binary, { cwd, env, args, timeoutMs = 10000 } = {}) {
+  const rpc = new RpcProcess({ binary, args, cwd, env, timeoutMs });
   try {
-    const result = await rpc.request('initialize', { protocolVersion: 1, clientInfo: { name: 'agent-delegation', version: '0.2.0' },
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const result = await rpc.request('initialize', ACP_INITIALIZE);
     if (result.protocolVersion !== 1) throw new Error('ACP runtime did not negotiate protocol version 1');
     return { protocolVerified: true, authenticated: null, models: null, catalogSource: null, modelAccessVerified: false,
       hint: 'ACP initialization passed. Authentication, advertised session modes/models and a completed task remain unverified.' };
@@ -119,24 +119,32 @@ export async function probeOpencodeCatalog(binary, { cwd, env, timeoutMs = 10000
     hint: `Model catalog listed. Authentication and account access are verified only by a completed task.${effortsHint ? ` ${effortsHint}` : ''}` };
 }
 
+export function acpAvailability(executor, { cwd, env } = {}) {
+  const launch = acpLaunch(executor, { cwd, env });
+  const binary = launch.runtime ? launch.runtime.binary : launch.binary && locateProviderBinary(launch.binary, { cwd, env });
+  const usable = binary && (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(binary));
+  return { ...launch, binary, available: Boolean(usable && (!launch.runtime || launch.runtime.status === 'ready')) };
+}
+
 export async function providerReadiness(executor, integration, { cwd, env = process.env, probe = false, timeoutMs, probes = {} } = {}) {
   // The official Antigravity ACP server takes about 30 seconds to answer initialize on Windows, even when warm.
   timeoutMs ??= integration === 'acp' ? 60000 : 10000;
   const capabilities = executorCapabilities(executor, integration);
-  const runtime = integration === 'acp' ? findAntigravityRuntime({ cwd, env }) : null;
-  const binary = runtime?.binary ?? (integration === 'acp' ? null : locateProviderBinary(env[`${executor.toUpperCase()}_BINARY`] ?? executor, { cwd, env }));
-  const report = { executor, integration, binary, available: runtime ? runtime.status === 'ready' : Boolean(binary),
+  const acp = integration === 'acp' ? acpAvailability(executor, { cwd, env }) : null;
+  const runtime = acp?.runtime;
+  const binary = acp ? acp.binary : locateProviderBinary(env[`${executor.toUpperCase()}_BINARY`] ?? executor, { cwd, env });
+  const report = { executor, integration, binary, available: acp ? acp.available : Boolean(binary),
     protocolVerified: false, authenticated: null, models: null, modelAccessVerified: false, capabilities,
-    probeIntegration: executor === 'codex' ? 'app-server' : executor === 'claude' ? 'agent-sdk' : integration,
+    probeIntegration: acp ? 'acp' : executor === 'codex' ? 'app-server' : executor === 'claude' ? 'agent-sdk' : integration,
     ...(runtime ? { runtime } : {}),
     // Google's FAQ and a Google forum moderator (discuss.ai.google.dev/t/187241, 2026-10-08) say third-party agents
     // orchestrating agy under a consumer login is unsupported and can trigger account suspension.
     ...(executor === 'agy' ? { policy: 'Google does not support orchestrating agy from third-party coding agents under a consumer (Free/Pro/Ultra) login and may suspend the account. Use a Gemini API key or Enterprise login, or another executor.' } : {}) };
-  if (!report.available) return { ...report, hint: integration === 'acp' ? 'Run acp-setup --check, then acp-setup --install if missing.' : `Install ${executor} or set ${executor.toUpperCase()}_BINARY.` };
+  if (!report.available) return { ...report, hint: acp?.hint ?? `Install ${executor} or set ${executor.toUpperCase()}_BINARY.` };
   if (!probe) return { ...report, hint: 'Executable found; use providers --probe to check the supported interface. Model access is verified only by a completed task.' };
   try {
-    const inspect = probes[executor] ?? (executor === 'codex' ? probeCodexCatalog : executor === 'claude' ? probeClaudeCatalog : executor === 'opencode' ? probeOpencodeCatalog : integration === 'acp' ? probeAcpProtocol : null);
-    if (inspect) Object.assign(report, await inspect(binary, { cwd, env, timeoutMs }));
+    const inspect = probes[executor] ?? (acp ? probeAcpProtocol : executor === 'codex' ? probeCodexCatalog : executor === 'claude' ? probeClaudeCatalog : executor === 'opencode' ? probeOpencodeCatalog : null);
+    if (inspect) Object.assign(report, await inspect(binary, { cwd, env, timeoutMs, args: acp?.args }));
     else {
       const result = runCli(binary, ['--version'], { cwd, env, timeoutMs });
       if (result.code !== 0) throw new Error(`CLI version probe failed (${failure(result, timeoutMs)}); check the installed runtime.`);

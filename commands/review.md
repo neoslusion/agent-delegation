@@ -21,5 +21,3 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" review "$ARGUMENTS"
 ```
 
 Return the command stdout verbatim. Do not paraphrase, summarize, or add commentary. Do not fix any issues mentioned in the review output.
-
-Note: `--background` and `--wait` flags removed. Harness manages background execution via `run_in_background: true` on Bash calls when needed.

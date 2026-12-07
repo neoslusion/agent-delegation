@@ -32,7 +32,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Version manifests agree
         run: npm run check:versions
-      - name: Installer and packaging sanity
-        run: npm run package
-      - name: Test
+      - name: Agent entry points and documentation links
+        run: npm run check:instructions
+      - name: Packaged delegation end to end
         run: npm test

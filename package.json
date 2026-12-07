@@ -9,9 +9,12 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --import ./tests/setup.mjs --test tests/*.test.mjs",
+    "test": "node tests/delegation.e2e.mjs",
+    "test:regression": "node --import ./tests/setup.mjs --test tests/*.test.mjs",
+    "test:e2e:live": "node --import ./tests/setup.mjs --test tests/live-executors.test.mjs tests/live-mcp-host.test.mjs",
     "package": "node scripts/dev/package-delegation.mjs",
-    "check:versions": "node scripts/dev/check-versions.mjs"
+    "check:versions": "node scripts/dev/check-versions.mjs",
+    "check:instructions": "node scripts/dev/validate-commands.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.288"

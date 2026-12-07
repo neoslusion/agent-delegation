@@ -2,7 +2,7 @@
 description: Hand a fully-specified task or plan step to the local agy (Antigravity) CLI for execution. Use when the user asks to give work to Antigravity/Gemini to carry out
 argument-hint: '[--resume|--fresh] [--model <slug>] [--effort low|medium|high] [--agent <name>] <task>'
 disable-model-invocation: true
-allowed-tools: Bash(node:*), AskUserQuestion
+allowed-tools: Agent, Bash(node:*), AskUserQuestion
 ---
 
 Delegate execution of the given task to the local agy CLI through the agy-rescue subagent.
@@ -29,5 +29,3 @@ Dispatch:
 When the subagent returns:
 - Return its output verbatim to the user.
 - If the subagent produced no output (Bash failed), report that delegation failed and do not fabricate a substitute answer.
-
-Note: `--background` and `--wait` flags removed. Harness manages background execution via `run_in_background: true` on Agent calls when needed.

@@ -24,6 +24,7 @@ import { resolveSupervisor, finishSupervisor } from './lib/supervisor-state.mjs'
 import { contextPrompt, contextReference, readTaskContext } from './lib/task-context.mjs';
 import { appendTaskEvent } from './lib/task-events.mjs';
 import { abortTaskProviderSession } from './lib/task-provider-abort.mjs';
+import { terminateProcess } from './lib/executors/cli-process.mjs';
 import { adviseTurns, advisorServer } from './lib/advisor.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -465,9 +466,19 @@ async function cmdCancel(argv, ctx) {
   const matchingJobs = jobs.filter(job => job.id === id || job.id.startsWith(id));
   if (matchingJobs.length) {
     const job = resolveCancelableJob(jobs, id);
-    mutateJob(ctx.root, job.id, current => current.status === 'cancelled' ? current : { ...current, status: 'cancelled', phase: 'cancelled', cancelledAt: isoNow() });
+    let target;
+    mutateJob(ctx.root, job.id, current => {
+      if (!['queued', 'running'].includes(current.status)) return current;
+      if (current.phase === 'checking') {
+        if (current.checkPid === undefined) throw new Error(`Job ${job.id} was started by a runner that did not track verification processes`);
+        if (current.checkPid) terminateProcess(current.checkPid, { requireTree: true });
+      }
+      target = current;
+      return { ...current, status: 'cancelled', phase: 'cancelled', checkPid: null, cancelledAt: isoNow() };
+    });
+    if (!target) throw new Error(`Job ${job.id} is no longer active`);
     appendTaskEvent(ctx.root, job.id, 'task.cancelled', { context: job.context ?? null });
-    await cancelTrackedJob(ctx.root, job, ctx.env);
+    if (target.phase !== 'checking') await cancelTrackedJob(ctx.root, target, ctx.env);
     write(ctx.out, `Cancelled job ${job.id}`);
     return 0;
   }

@@ -121,6 +121,11 @@ function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, e
     const existing = readJobFile(root, id);
     if (existing) {
       if (existing.dispatchFingerprint !== identity) throw new Error('Request ID was already used for a different assignment or route');
+      // Compare stored verification settings separately so existing retry keys remain valid.
+      if (JSON.stringify(existing.checks ?? []) !== JSON.stringify(checks)
+        || (checks.length && (existing.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS) !== checkTimeoutMs)) {
+        throw new Error('Request ID was already used for different acceptance checks or check timeout');
+      }
       return { record: existing, created: false, child: null, spawned: null };
     }
     const activeTurn = sameSession && visibleTasks(root, sessionId).some(task => !TERMINAL_TASKS.has(task.status)
@@ -192,12 +197,13 @@ export async function runDispatch(command, argv, context = {}) {
     const checkTimeoutMs = opts['check-timeout-ms'] === undefined
       ? (previous?.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS)
       : Number(opts['check-timeout-ms']);
-    if (!Number.isSafeInteger(checkTimeoutMs) || checkTimeoutMs <= 0) throw new Error('--check-timeout-ms requires a positive integer');
+    if (!Number.isSafeInteger(checkTimeoutMs) || checkTimeoutMs <= 0 || checkTimeoutMs > 2147000000) throw new Error('--check-timeout-ms requires a positive integer below 2147000001');
     const config = loadDelegationConfig(cwd, opts.config, env);
     const route = dispatchRoute(config, opts, previous);
     if (route.transport === 'native') throw new Error(`Role ${route.role} uses native ${route.executor} agent ${route.nativeAgent}; dispatch through the host or explicitly pass --executor ${route.executor}`);
     const adapter = get(route.executor, route.integration);
     requireCapabilities(route.executor, { integration: route.integration, agent: route.agent, advisor: route.advisor, jsonSchema: opts['json-schema'] });
+    if (route.integration === 'acp' && route.fallbackModels?.length) throw new Error('ACP does not support automatic model chains; select a single model or use the CLI integration');
     if (route['timeout-ms'] !== undefined && (!Number.isSafeInteger(Number(route['timeout-ms'])) || Number(route['timeout-ms']) <= 0 || Number(route['timeout-ms']) > 2147000000)) throw new Error('Executor timeout must be a positive integer below 2147000001');
     const timeoutMs = waitBudget(opts['wait-timeout-ms']);
     const sameSession = previous && !opts.fresh && previous.executor === route.executor && (previous.integration ?? 'cli') === route.integration;

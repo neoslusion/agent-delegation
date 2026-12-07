@@ -48,7 +48,11 @@ console.log('Acceptance passed');
 
 export function behaviorHostSpec(host, { model, pluginPath = plugin } = {}) {
   if (host === 'claude') return ['--print', '--output-format', 'stream-json', '--verbose', '--plugin-dir', pluginPath,
-    '--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Glob,Grep,Edit,Write,Bash(node *),Bash(rtk proxy node *)', ...(model ? ['--model', model] : [])];
+    '--permission-mode', 'acceptEdits', '--allowedTools', [
+      'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(node *)', 'Bash(rtk proxy node *)',
+      ...['delegation_capabilities', 'delegate_task', 'task_status', 'task_wait', 'task_follow_up', 'task_cancel']
+        .map(name => `mcp__plugin_agent-delegation_delegation__${name}`),
+    ].join(','), ...(model ? ['--model', model] : [])];
   if (host === 'codex') return ['--ask-for-approval', 'never', 'exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(model ? ['--model', model] : []), '-'];
   throw new Error('--host must be codex or claude');
 }

@@ -24,5 +24,3 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" plan "$ARGUMENTS"
 ```
 
 Return the command stdout verbatim. If non-zero exit, report error and stop.
-
-Note: `--background` and `--wait` flags removed. Harness manages background execution via `run_in_background: true` on Bash calls when needed.

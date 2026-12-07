@@ -4,21 +4,21 @@ import { claudeExecutor } from './claude.mjs';
 import { opencodeExecutor } from './opencode.mjs';
 import { runCodexAppServer } from './codex-app-server.mjs';
 import { runClaudeAgentSdk } from './claude-agent-sdk.mjs';
-import { runAntigravityAcp } from './managed-antigravity-acp.mjs';
+import { runAcpProvider } from './acp.mjs';
 import { executorCapabilities, requireCapabilities } from './capabilities.mjs';
-import { findAntigravityRuntime } from '../antigravity-runtime.mjs';
+import { acpAvailability } from '../provider-readiness.mjs';
 
 const REGISTRY = { agy: agyExecutor, codex: codexExecutor, claude: claudeExecutor, opencode: opencodeExecutor };
-const RICH_RUNNERS = { 'app-server': runCodexAppServer, 'agent-sdk': runClaudeAgentSdk, acp: runAntigravityAcp };
+const RICH_RUNNERS = { 'app-server': runCodexAppServer, 'agent-sdk': runClaudeAgentSdk };
 
-function acpPreflight({ cwd, env = process.env } = {}) {
-  const runtime = findAntigravityRuntime({ cwd, env });
+function acpPreflight(id, options) {
+  const report = acpAvailability(id, options);
   return {
-    ready: runtime.status === 'ready',
-    binary: runtime.status === 'ready',
+    ready: report.available,
+    binary: report.available,
     auth: null,
-    runtime,
-    hint: 'File presence only; use providers --executor agy --integration acp --probe to check the protocol, or acp-setup --install if missing.',
+    runtime: report.runtime,
+    hint: report.hint,
   };
 }
 
@@ -34,11 +34,11 @@ export function get(id, integration = 'cli') {
     throw new Error(`${id} does not support integration ${integration} (supported: ${executor.integrations.join(', ')})`);
   }
   if (integration === 'cli') return { ...executor, capabilities };
-  const run = RICH_RUNNERS[integration];
+  const run = integration === 'acp' ? (input, context) => runAcpProvider(id, input, context) : RICH_RUNNERS[integration];
   return {
     ...executor,
     capabilities,
-    preflight: integration === 'acp' ? acpPreflight : executor.preflight,
+    preflight: integration === 'acp' ? options => acpPreflight(id, options) : executor.preflight,
     runTask: (input, context) => {
       requireCapabilities(id, { ...input.options, integration });
       return run(input, context);

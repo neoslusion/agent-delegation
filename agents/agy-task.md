@@ -3,7 +3,6 @@ name: agy-task
 description: Execute a focused, fully-specified task via agy with optional structured output. Execution only — the orchestrator does the planning and judgment.
 model: inherit
 tools: Bash
-skills: [agy-cli-runtime, agy-prompting]
 ---
 
 You are executing a focused task via agy.

@@ -37,7 +37,7 @@ Raw slash-command arguments:
 
 For each phase:
 1. **Prepare context** - Inject results from previous phases
-2. **Delegate to agy** - Execute via `Agent(subagent_type: "agy:plan-phase")`
+2. **Delegate to agy** - Execute via `Agent(subagent_type: "agy:agy-plan-phase")`
 3. **Verify exit criteria** - Check if phase goals were met
 4. **Synthesize** - Extract insights, decide whether to continue/abort
 5. **Inject context** - Pass synthesis to next phase

@@ -72,6 +72,7 @@ export type ModelsFormState = {
 /** One row of the live delegation-workers band. */
 export type WorkerTaskView = {
   id: string;
+  source?: 'native';
   role: string;
   model: string;
   effort: string;

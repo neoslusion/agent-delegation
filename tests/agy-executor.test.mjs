@@ -90,9 +90,9 @@ test('registry exposes the agy adapter', () => {
   assert.throws(() => get('nope'), /unknown executor/);
   assert.deepEqual(list(), [
     { id: 'agy', binary: 'agy', integrations: ['cli', 'acp'] },
-    { id: 'codex', binary: 'codex', integrations: ['cli', 'app-server'] },
-    { id: 'claude', binary: 'claude', integrations: ['cli', 'agent-sdk'] },
-    { id: 'opencode', binary: 'opencode', integrations: ['cli'] },
+    { id: 'codex', binary: 'codex', integrations: ['cli', 'app-server', 'acp'] },
+    { id: 'claude', binary: 'claude', integrations: ['cli', 'agent-sdk', 'acp'] },
+    { id: 'opencode', binary: 'opencode', integrations: ['cli', 'acp'] },
   ]);
 });
 
@@ -102,7 +102,7 @@ test('registry returns independent views instead of mutating the registered adap
   assert.equal(rich.capabilities.integration, 'app-server');
   assert.equal(first.capabilities.integration, 'cli', 'a later rich lookup must not rewrite an earlier CLI view');
   assert.notEqual(first, get('codex'));
-  assert.deepEqual(get('codex').integrations, ['cli', 'app-server']);
+  assert.deepEqual(get('codex').integrations, ['cli', 'app-server', 'acp']);
 });
 
 test('isPermissionDenied covers envelope errors, notices, and responses', () => {

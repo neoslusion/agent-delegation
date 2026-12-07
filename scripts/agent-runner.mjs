@@ -115,7 +115,7 @@ function printHelp(out) {
     '  providers [--role NAME | --executor PROVIDER [--model M]] [--probe] [--json]',
     '  models [list] [--no-probe]; models set ROLE --executor E [--model M | --models M1,M2,...] [--effort E] [--transport T] [--purpose P] [--fallback ROLE] [--startup lean|full]; models unset ROLE',
     '  route --role NAME --host HOST',
-    '  delegate ASSIGNMENT | --prompt-file FILE --role NAME [--executor PROVIDER --model M] [--approve-all] [--request-id KEY] [--timeout-ms N] [--wait] [--check "CMD"]... [--check-timeout-ms N]',
+    '  delegate ASSIGNMENT | --prompt-file FILE --role NAME [--executor PROVIDER --model M] [--integration ROUTE] [--approve-all] [--request-id KEY] [--timeout-ms N] [--wait] [--check "CMD"]... [--check-timeout-ms N]',
     '  tasks [ID] [--all]; tasks ID --brief [--json]; wait ID [--timeout-ms 60000 | --wake]; wait ID ID... --wake [--any]; watch [ID] [--after N]',
     '  follow-up ID ASSIGNMENT [--executor PROVIDER] [--timeout-ms N] [--fresh] [--wait]',
     '  steer ID MESSAGE; interrupt ID; cancel ID',
@@ -124,7 +124,7 @@ function printHelp(out) {
     '  events ID [--after N --wait]; notifications [--ack]',
     'Use --cwd DIR, a stable --session-id ID, and --json for machine-readable output.',
     'Wait/watch budgets never cancel a worker. Executor limits use --timeout-ms on delegate.',
-    'Compatibility commands: task, review, status, result, config. See the plugin references for details.',
+    'Other commands: config, executors, task, review, status, result.',
   ].join('\n') + '\n');
   return 0;
 }

@@ -1,6 +1,6 @@
 import type { Register } from 'claude-code';
 import { modelsCommandHooks, registerModelsCommand, renderModelsForm } from './register';
-import { renderWorkers, startWorkersPolling } from './workers';
+import { refreshWorkers, renderWorkers, startWorkersPolling } from './workers';
 
 /**
  * The plugin's one hooks module. It owns the single session.start and the
@@ -13,6 +13,17 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await registerModelsCommand($);
     startWorkersPolling($);
+    return next(e);
+  });
+
+  on('agent.spawn', async ($, e, next) => {
+    const result = await next(e);
+    if (result.agentId) refreshWorkers($);
+    return result;
+  });
+
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId) refreshWorkers($);
     return next(e);
   });
 

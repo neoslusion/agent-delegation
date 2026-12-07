@@ -2,10 +2,15 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { runCommand, binaryAvailable } from '../process.mjs';
 
-export function terminateProcess(pid) {
+export function terminateProcess(pid, { requireTree = false } = {}) {
   if (!pid) throw new Error('job has no pid to cancel');
   if (process.platform === 'win32') {
-    if (runCommand('taskkill', ['/pid', String(pid), '/T', '/F']).code === 0) return;
+    const result = runCommand('taskkill', ['/pid', String(pid), '/T', '/F'], { timeoutMs: 10000 });
+    if (result.code === 0) return;
+    if (requireTree) {
+      try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return; }
+      throw new Error(`Could not stop verification process tree ${pid}: ${(result.stderr || result.error?.message || 'taskkill failed').trim()}`);
+    }
   } else {
     try { process.kill(-pid, 'SIGKILL'); return; } catch (err) { if (err.code !== 'ESRCH') throw err; }
   }
@@ -31,6 +36,7 @@ export function runCli({ binary, args, prompt, cwd, env = process.env, timeoutMs
     const kill = () => { try { terminateProcess(child.pid); } catch {} };
     const handleLine = (line) => {
       if (!line.trim()) return;
+      onStdoutLine?.(line);
       try { onEvent(JSON.parse(line)); }
       catch (err) { protocolError = `Invalid ${binary} event stream: ${err.message}`; kill(); }
     };
@@ -46,7 +52,6 @@ export function runCli({ binary, args, prompt, cwd, env = process.env, timeoutMs
     child.on('spawn', () => onProgress({ type: 'spawn', pid: child.pid, binary }));
     child.stdout.on('data', chunk => {
       const text = decoder.write(chunk);
-      onStdoutLine?.(text);
       pending += text;
       const lines = pending.split('\n');
       pending = lines.pop();

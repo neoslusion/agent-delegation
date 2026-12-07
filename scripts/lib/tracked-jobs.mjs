@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { isoNow, generateJobId, mutateJob, readJobFile, resolveJobLogFile, upsertJob } from './state.mjs';
 import { appendTaskEvent } from './task-events.mjs';
 import { MODEL_UNAVAILABLE } from './executors/opencode.mjs';
+import { terminateProcess } from './executors/cli-process.mjs';
 
 export const DEFAULT_CHECK_TIMEOUT_MS = 600000;
 const CHECK_TAIL_LINES = 40;
@@ -143,38 +144,67 @@ export function createJobProgressUpdater(root, job) {
 
 // The runner, not the worker, verifies acceptance commands. It runs in the worker process with the
 // worker's environment, minus the flags that would make a child think it is itself a worker or a test.
-function runAcceptanceChecks(root, job) {
+async function runAcceptanceChecks(root, job) {
   // Checks can take minutes; expose that state so parent views stop showing a live worker.
-  createJobProgressUpdater(root, job).setPhase('checking');
+  createJobProgressUpdater(root, job).patch({ phase: 'checking', checkPid: null });
   appendTaskEvent(root, job.id, 'task.checking', { count: job.checks.length, commands: job.checks.slice(0, 8) });
   const configured = Number(job.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
-  const timeoutMs = Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_CHECK_TIMEOUT_MS;
+  const timeoutMs = Number.isSafeInteger(configured) && configured > 0 && configured <= 2147000000 ? configured : DEFAULT_CHECK_TIMEOUT_MS;
   const env = { ...process.env };
   delete env.AGENT_DELEGATION_WORKER;
   delete env.NODE_TEST_CONTEXT;
-  return job.checks.map(command => {
+  const results = [];
+  for (const command of job.checks) {
     const startedAt = Date.now();
     let child;
     try {
-      child = spawnSync(String(command), {
-        shell: true,
-        cwd: job.workspaceRoot ?? process.cwd(),
-        env,
-        timeout: timeoutMs,
-        encoding: 'utf8',
-        windowsHide: true,
+      // Publish the PID under the same lock that cancel uses to claim the task.
+      mutateJob(root, job.id, current => {
+        if (current.status === 'cancelled') return current;
+        child = spawn(command, {
+          shell: true,
+          cwd: job.workspaceRoot ?? process.cwd(),
+          env,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return { ...current, checkPid: child.pid ?? null };
       });
     } catch (error) {
-      child = { error, status: null };
+      if (child?.pid) terminateProcess(child.pid, { requireTree: true });
+      throw error;
     }
-    const timedOut = child.error?.code === 'ETIMEDOUT';
-    const exitCode = child.status ?? null;
+    if (!child) break;
+    const { exitCode, timedOut, output } = await collectCheckOutput(child, timeoutMs);
+    mutateJob(root, job.id, current => current.checkPid === child.pid ? { ...current, checkPid: null } : current);
     const failed = timedOut || (exitCode ?? 1) !== 0;
-    const output = `${child.stdout ?? ''}${child.stderr ?? ''}` || (child.error ? String(child.error.message) : '');
     const tail = output.split(/\r?\n/).slice(-CHECK_TAIL_LINES).join('\n').slice(-CHECK_TAIL_CHARS);
     const result = { command: String(command), exitCode, timedOut, durationMs: Date.now() - startedAt, tail };
     if (failed) result.failures = extractCheckFailures(output);
-    return result;
+    results.push(result);
+  }
+  return results;
+}
+
+function collectCheckOutput(child, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let timedOut = false, output = '', error;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { if (child.pid) terminateProcess(child.pid, { requireTree: true }); }
+      catch (failure) { reject(failure); }
+    }, timeoutMs);
+    const capture = chunk => { output = (output + chunk).slice(-1024 * 1024); };
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8');
+      stream.on('data', capture);
+    }
+    child.once('error', failure => { error = failure; });
+    child.once('close', exitCode => {
+      clearTimeout(timer);
+      resolve({ exitCode, timedOut, output: output || error?.message || '' });
+    });
   });
 }
 
@@ -194,7 +224,7 @@ export async function runTrackedJob({ root, job, run }) {
     let errorMessage = result?.error ?? null;
     let checkResults;
     if (workerStatus === 'completed' && job.checks?.length) {
-      checkResults = runAcceptanceChecks(root, job);
+      checkResults = await runAcceptanceChecks(root, job);
       // Checks can take minutes; a parent may cancel the task while they run. Never revive it.
       const during = readJobFile(root, job.id);
       if (during?.status === 'cancelled') {
@@ -216,7 +246,8 @@ export async function runTrackedJob({ root, job, run }) {
       && !/^Executor timed out/.test(String(errorMessage ?? ''))
       && !result?.changedFiles?.length;
     const exitCode = status === 'failed' && workerStatus === 'completed' ? 1 : (result?.exitCode ?? (status === 'completed' ? 0 : 1));
-    updater.patch({ status, phase: status === 'completed' ? 'done' : status, result, ...(checkResults ? { checkResults } : {}), completedAt: isoNow(), exitCode, errorMessage, ...(unavailable ? { unavailable: true } : {}) });
+    const final = updater.patch({ status, phase: status === 'completed' ? 'done' : status, result, ...(checkResults ? { checkResults } : {}), completedAt: isoNow(), exitCode, errorMessage, ...(unavailable ? { unavailable: true } : {}) });
+    if (final.status === 'cancelled' && status !== 'cancelled') return final;
     appendTaskEvent(root, job.id, `task.${status}`, { conversationId: job.conversationId ?? result?.conversationId ?? null, summary: String(result?.response ?? '').slice(0, 8192), error: String(errorMessage ?? '').slice(0, 8192) || null, changedFiles: result?.changedFiles?.slice(0, 256) ?? [], context: job.context ?? null, ...(unavailable ? { unavailable: true } : {}) });
   } catch (err) {
     const persisted = readJobFile(root, job.id);

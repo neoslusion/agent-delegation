@@ -1,12 +1,14 @@
 const RICH = {
   'app-server': { executor: 'codex', resume: true, structuredOutput: true, steering: true, interrupt: true, approvals: true },
   'agent-sdk': { executor: 'claude', resume: true, structuredOutput: true, steering: true, interrupt: true, approvals: true },
-  acp: { executor: 'agy', resume: true, structuredOutput: false, steering: false, interrupt: true, approvals: true },
 };
 
 export function executorCapabilities(executor, integration = 'cli') {
   // OpenCode's CLI has no schema-constrained output mode.
   if (integration === 'cli') return { executor, integration, resume: true, structuredOutput: executor !== 'opencode', steering: false, interrupt: false, approvals: false };
+  if (integration === 'acp' && ['agy', 'codex', 'claude', 'opencode'].includes(executor)) {
+    return { executor, integration, resume: true, structuredOutput: false, steering: false, interrupt: true, approvals: true };
+  }
   const capabilities = RICH[integration];
   if (!capabilities || capabilities.executor !== executor) throw new Error(`${executor} does not support integration ${integration}`);
   return { ...capabilities, integration };
