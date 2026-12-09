@@ -796,13 +796,13 @@ test('a single plugin data directory is used when CLAUDE_PLUGIN_DATA is absent',
   const calls: RunCall[] = [];
   const listed: string[] = [];
   fakes(on, { CLAUDE_CONFIG_DIR: '/cfg' },
-    [dir('agent-delegation-agy-plugin-cc'), dir('unrelated-plugin')], listed, calls, standardRun);
+    [dir('agent-delegation-agent-delegation'), dir('unrelated-plugin')], listed, calls, standardRun);
   await start($);
   const ui = await mountBand($);
   await $.command.run(RUN);
   expect(listed[0]).toMatch(/plugins[\\/]data$/);
   for (const call of calls) {
-    expect(call.init?.env?.AGENT_DELEGATION_DATA).toBe('/cfg/plugins/data/agent-delegation-agy-plugin-cc');
+    expect(call.init?.env?.AGENT_DELEGATION_DATA).toBe('/cfg/plugins/data/agent-delegation-agent-delegation');
   }
   await ui.unmount();
 });

@@ -2,7 +2,7 @@
 
 Terminal-first orchestration for your installed **OpenCode**, **Codex**, **Claude Code** and **agy** agents, inside a **Codex or Claude Code** host session. Configure your orchestrator, planner, advisor, executor and reviewer models; your existing host plans, delegates, verifies and follows up. CLI execution stays the default; optional Codex App Server, Claude Agent SDK and Antigravity ACP adapters add provider events and active-task controls.
 
-This extends the original agy plugin. Existing `/agy:*` commands and their installer remain available; see [legacy documentation](docs/legacy-agy.md). The repository and local marketplace keep the historical `agy-plugin-cc` name so existing installs keep resolving; the installable plugin and package are `agent-delegation`.
+This extends the original agy plugin. Existing `/agy:*` commands and their installer remain available; see [legacy documentation](docs/legacy-agy.md). The repository, local marketplace, installable plugin and package are all `agent-delegation`.
 
 ## Quick start
 

@@ -1,6 +1,6 @@
 # Legacy agy plugin
 
-The original Claude Code plugin remains available as `agy@agy-plugin-cc`. Use the regular `agy` CLI and authenticate before running these commands. Review the provider and project trust requirements before sending source code. [Trust boundaries](security.md)
+The original Claude Code plugin remains available as `agy@agent-delegation`. Use the regular `agy` CLI and authenticate before running these commands. Review the provider and project trust requirements before sending source code. [Trust boundaries](security.md)
 
 ```sh
 node scripts/dev/install.mjs

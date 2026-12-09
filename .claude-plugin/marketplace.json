@@ -1,6 +1,6 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "agy-plugin-cc",
+  "name": "agent-delegation",
   "description": "Delegate bounded tasks to local Codex, Claude Code, OpenCode and agy CLIs while the host plans and verifies.",
   "owner": {
     "name": "ducle",
