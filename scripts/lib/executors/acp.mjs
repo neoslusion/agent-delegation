@@ -1,4 +1,4 @@
-import { RpcProcess } from './rpc-process.mjs';
+import { acquireRpcSession } from './rpc-pool.mjs';
 import { watchTaskControls } from '../task-controls.mjs';
 import { acpLaunch } from './acp-launch.mjs';
 
@@ -7,7 +7,7 @@ export const ACP_INITIALIZE = { protocolVersion: 1, clientInfo: { name: 'agent-d
 export async function runAcpProvider(executor, input, context = {}) {
   const launch = acpLaunch(executor, { ...context, binary: input.options?.binary });
   if (!launch.binary || (launch.runtime && launch.runtime.status !== 'ready')) throw new Error(launch.hint);
-  return runAcp(input, { ...context, ...launch });
+  return runAcp(input, { ...context, ...launch, executor });
 }
 
 const choices = option => Array.isArray(option?.options) ? option.options.flatMap(entry => entry.options ?? [entry]) : [];
@@ -20,40 +20,50 @@ async function selectOption(rpc, sessionId, option, value, label) {
 }
 
 async function runAcp({ job = {}, prompt, options = {}, onProgress = () => {}, onTaskEvent = () => {}, onStderrLine },
-  { cwd = process.cwd(), env = process.env, binary, args, modes: permissionModes } = {}) {
+  { cwd = process.cwd(), env = process.env, binary, args, modes: permissionModes, executor = 'acp' } = {}) {
   if (options.jsonSchema) throw new Error('ACP has no schema-constrained output; select a structured integration for supervisor roles');
   const result = { status: 'failed', response: '', error: null, conversationId: null, structuredOutput: null, usage: null, changedFiles: [] };
   const writable = job.jobClass !== 'review' && !options.readOnly && options.approveAll === true;
   const writes = new Set();
-  let interrupted = false, stopControls = () => {};
-  const rpc = new RpcProcess({ binary, args, cwd, env: { ...env, AGENT_DELEGATION_WORKER: '1' }, timeoutMs: options.timeoutMs, onProgress, onStderrLine,
-    onNotification(method, params) {
-      if (method !== 'session/update' || params.sessionId !== result.conversationId) return;
-      const update = params.update;
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') result.response += update.content.text;
-      if (update?.sessionUpdate === 'tool_call') {
-        onProgress({ type: 'tool', name: update.title ?? update.kind ?? 'working' });
-        if (['edit', 'delete', 'move'].includes(update.kind)) {
-          writes.add(update.toolCallId);
-          for (const location of update.locations ?? []) if (location.path) result.changedFiles.push(location.path);
-        }
-      }
-      if (update?.sessionUpdate === 'tool_call_update') {
-        if (writes.has(update.toolCallId)) for (const location of update.locations ?? []) if (location.path) result.changedFiles.push(location.path);
-        if (update.status === 'failed') onTaskEvent({ type: 'tool.failed', data: { toolCallId: update.toolCallId } });
-      }
-    },
-    onRequest(method, params, id) {
-      if (method !== 'session/request_permission') return undefined;
-      const allowed = writable && Boolean(result.conversationId) && params.sessionId === result.conversationId && !interrupted;
-      const kind = allowed ? 'allow_once' : 'reject_once';
-      const option = params.options?.find(option => option.kind === kind);
-      onTaskEvent({ type: allowed && option ? 'permission.granted' : 'permission.denied', data: { requestId: String(id), toolCallId: params.toolCall?.toolCallId } });
-      return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
-    },
-  });
+  let interrupted = false, stopControls = () => {}, rpc = null;
   try {
-    const initialized = await rpc.request('initialize', ACP_INITIALIZE);
+    rpc = await acquireRpcSession({
+      kind: `acp:${executor}`,
+      binary,
+      args,
+      cwd,
+      env,
+      initMethod: 'initialize',
+      initParams: ACP_INITIALIZE,
+      timeoutMs: options.timeoutMs,
+      onProgress,
+      onStderrLine,
+      onNotification(method, params) {
+        if (method !== 'session/update' || params.sessionId !== result.conversationId) return;
+        const update = params.update;
+        if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') result.response += update.content.text;
+        if (update?.sessionUpdate === 'tool_call') {
+          onProgress({ type: 'tool', name: update.title ?? update.kind ?? 'working' });
+          if (['edit', 'delete', 'move'].includes(update.kind)) {
+            writes.add(update.toolCallId);
+            for (const location of update.locations ?? []) if (location.path) result.changedFiles.push(location.path);
+          }
+        }
+        if (update?.sessionUpdate === 'tool_call_update') {
+          if (writes.has(update.toolCallId)) for (const location of update.locations ?? []) if (location.path) result.changedFiles.push(location.path);
+          if (update.status === 'failed') onTaskEvent({ type: 'tool.failed', data: { toolCallId: update.toolCallId } });
+        }
+      },
+      onRequest(method, params, id) {
+        if (method !== 'session/request_permission') return undefined;
+        const allowed = writable && Boolean(result.conversationId) && params.sessionId === result.conversationId && !interrupted;
+        const kind = allowed ? 'allow_once' : 'reject_once';
+        const option = params.options?.find(option => option.kind === kind);
+        onTaskEvent({ type: allowed && option ? 'permission.granted' : 'permission.denied', data: { requestId: String(id), toolCallId: params.toolCall?.toolCallId } });
+        return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
+      },
+    });
+    const initialized = rpc.initResult;
     if (initialized.protocolVersion !== 1) throw new Error('ACP runtime did not negotiate protocol version 1');
     const capabilities = initialized.agentCapabilities;
     const resume = capabilities?.sessionCapabilities?.resume ?? initialized.sessionCapabilities?.resume;
@@ -86,14 +96,21 @@ async function runAcp({ job = {}, prompt, options = {}, onProgress = () => {}, o
       if (!session.modes?.availableModes?.some(entry => entry.id === mode)) throw new Error(`ACP server does not advertise required ${mode} permission mode`);
       await rpc.request('session/set_mode', { sessionId: result.conversationId, modeId: mode });
     }
-    onTaskEvent({ type: 'session.started', data: { conversationId: result.conversationId, integration: 'acp' } });
+    onTaskEvent({ type: 'session.started', data: { conversationId: result.conversationId, integration: 'acp', pooled: rpc.reused === true } });
+    const promptRequest = rpc.request('session/prompt', { sessionId: result.conversationId, prompt: [{ type: 'text', text: prompt }] });
     stopControls = watchTaskControls(options.stateRoot, job.id, {
       interrupt: async () => { interrupted = true; rpc.notify('session/cancel', { sessionId: result.conversationId }); },
     }, onTaskEvent);
-    const finished = await rpc.request('session/prompt', { sessionId: result.conversationId, prompt: [{ type: 'text', text: prompt }] });
+    const finished = await promptRequest;
     result.status = interrupted || finished.stopReason === 'cancelled' ? 'cancelled' : finished.stopReason === 'end_turn' ? 'completed' : 'failed';
     if (result.status === 'failed') result.error = `ACP prompt stopped: ${finished.stopReason}`;
   } catch (error) { result.error = error.message; }
-  finally { stopControls(); rpc.close(); }
+  finally {
+    stopControls();
+    if (rpc) {
+      if (result.status === 'completed' && !interrupted) await rpc.release();
+      else rpc.close();
+    }
+  }
   return { ...result, changedFiles: [...new Set(result.changedFiles)], exitCode: result.status === 'completed' ? 0 : 1 };
 }

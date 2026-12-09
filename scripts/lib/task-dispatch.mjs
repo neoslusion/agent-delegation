@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { parseArgs, rejectUnsupported } from './args.mjs';
 import { loadDelegationConfig, resolveRoute } from './delegation-config.mjs';
@@ -15,6 +15,7 @@ import { appendTaskEvent } from './task-events.mjs';
 import { visibleTasks, selectTask, waitForTask, renderTaskSnapshot, TERMINAL_TASKS } from './task-view.mjs';
 import { waitBudget } from './terminal-tasks.mjs';
 import { advisorExecution } from './advisor.mjs';
+import { createTaskWorktree } from './task-worktree.mjs';
 
 const WORKER = resolve(import.meta.dirname, '../task-worker.mjs');
 const ROUTE_FIELDS = ['role', 'executor', 'integration', 'model', 'fallbackModels', 'effort', 'agent', 'advisor', 'startup', 'timeout-ms', 'instructions', 'readOnly', 'purpose'];
@@ -116,7 +117,7 @@ function startWorker({ root, record, cwd, env, sessionId }) {
   }
 }
 
-function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs }) {
+function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs, useWorktree }) {
   return withArtifactLock(join(root, 'dispatch', id), () => {
     const existing = readJobFile(root, id);
     if (existing) {
@@ -134,6 +135,14 @@ function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, e
       && (task.conversationId === previous.conversationId || task.execution?.conversation === previous.conversationId));
     if (activeTurn) throw new Error('Native session already has an active turn; wait before following up');
 
+    let worktree = null;
+    if (previous?.worktree?.status === 'active' && existsSync(previous.worktree.worktreePath)) {
+      worktree = previous.worktree;
+    } else if (useWorktree) {
+      worktree = createTaskWorktree(cwd, { env });
+    }
+    const workerCwd = worktree ? worktree.worktreePath : cwd;
+
     const snapshot = takeContext();
     Object.assign(execution, { 'context-id': snapshot.id, 'context-revision': String(snapshot.revision) });
     const record = createJobRecord({
@@ -141,7 +150,7 @@ function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, e
       kind: 'task',
       request: prompt,
       sessionId,
-      workspaceRoot: cwd,
+      workspaceRoot: workerCwd,
       overrides: {
         id,
         role: route.role ?? null,
@@ -159,11 +168,12 @@ function publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, e
         dispatchFingerprint: identity,
         checks,
         checkTimeoutMs,
+        ...(worktree ? { worktree, parentWorkspaceRoot: cwd } : {}),
         execution,
       },
     });
     createJobLogFile(root, record);
-    return { record, created: true, ...startWorker({ root, record, cwd, env, sessionId }) };
+    return { record, created: true, ...startWorker({ root, record, cwd: workerCwd, env, sessionId }) };
   });
 }
 
@@ -171,8 +181,8 @@ export async function runDispatch(command, argv, context = {}) {
   const out = context.out ?? process.stdout, err = context.err ?? process.stderr, env = context.env ?? process.env;
   try {
     if (env.AGENT_DELEGATION_WORKER === '1') throw new Error('A delegated worker cannot launch another task');
-    const { opts, positionals } = parseArgs(argv, { extraValue: ['check', 'check-timeout-ms'], repeatable: ['check'] });
-    const allowed = ['cwd', 'config', 'session-id', 'role', 'executor', 'integration', 'model', 'effort', 'agent', 'timeout-ms', 'prompt-file', 'context-id', 'context-revision', 'approve-all', 'json-schema', 'request-id', 'json', 'wait', 'wait-timeout-ms', 'fresh', 'check', 'check-timeout-ms'];
+    const { opts, positionals } = parseArgs(argv, { extraBool: ['worktree'], extraValue: ['check', 'check-timeout-ms'], repeatable: ['check'] });
+    const allowed = ['cwd', 'config', 'session-id', 'role', 'executor', 'integration', 'model', 'effort', 'agent', 'timeout-ms', 'prompt-file', 'context-id', 'context-revision', 'approve-all', 'json-schema', 'request-id', 'json', 'wait', 'wait-timeout-ms', 'fresh', 'check', 'check-timeout-ms', 'worktree'];
     rejectUnsupported(opts, allowed, command);
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
     const root = taskRoot(cwd, env), sessionId = opts['session-id'] ?? taskSession(env);
@@ -209,14 +219,19 @@ export async function runDispatch(command, argv, context = {}) {
     const sameSession = previous && !opts.fresh && previous.executor === route.executor && (previous.integration ?? 'cli') === route.integration;
     if (sameSession && !previous.conversationId) throw new Error('Previous task has no native session; use --fresh for an explicit handoff');
     let snapshot = opts['context-id'] ? readTaskContext(root, opts['context-id'], opts['context-revision'] === undefined ? null : Number(opts['context-revision'])) : previous?.context ? readTaskContext(root, previous.context.id, previous.context.revision) : null;
-    const execution = executionFor(config, route, { approveAll: opts['approve-all'], conversation: sameSession ? previous.conversationId : null, jsonSchema: opts['json-schema'] });
-    const identity = fingerprint({ prompt, execution, previousTaskId: previous?.id ?? null, context: snapshot ? contextReference(snapshot) : null });
+    // A follow-up continues the same job, so it keeps the previous task's write
+    // permission unless this round says otherwise; otherwise a fix-up round on a
+    // writer silently runs read-only and cannot edit anything.
+    const approveAll = opts['approve-all'] ?? previous?.execution?.['approve-all'];
+    const execution = executionFor(config, route, { approveAll, conversation: sameSession ? previous.conversationId : null, jsonSchema: opts['json-schema'] });
+    const useWorktree = opts.worktree === true;
+    const identity = fingerprint({ prompt, execution, previousTaskId: previous?.id ?? null, context: snapshot ? contextReference(snapshot) : null, ...(useWorktree ? { worktree: true } : {}) });
     const id = opts['request-id'] ? `task-${fingerprint([sessionId, opts['request-id']]).slice(0, 24)}` : generateJobId('task');
     const takeContext = () => {
       if (!snapshot || (previous && !sameSession && !opts['context-id'])) snapshot = buildContext(root, previous, prompt, snapshot);
       return snapshot;
     };
-    const publish = () => publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs });
+    const publish = () => publishTask({ root, id, identity, sessionId, route, prompt, cwd, env, execution, previous, sameSession, opts, adapter, takeContext, checks, checkTimeoutMs, useWorktree });
     const published = sameSession
       ? withArtifactLock(join(root, 'conversations', fingerprint([route.executor, route.integration, previous.conversationId])), publish)
       : publish();
@@ -238,7 +253,8 @@ export async function runDispatch(command, argv, context = {}) {
     }
     // A writable role without approval silently runs read-only and still "completes"; say so up front.
     const notice = job.jobClass === 'task' && !job.write ? READ_ONLY_NOTICE : undefined;
-    const receipt = { taskId: id, status: job.status, created, executor: job.executor, integration: job.integration, role: job.role, write: job.write === true, ...(notice ? { notice } : {}), context: job.context, previousTaskId: job.previousTaskId };
+    const worktreeSummary = job.worktree ? { path: job.worktree.worktreePath, baseCommit: job.worktree.baseCommit, status: job.worktree.status } : undefined;
+    const receipt = { taskId: id, status: job.status, created, executor: job.executor, integration: job.integration, role: job.role, write: job.write === true, ...(worktreeSummary ? { worktree: worktreeSummary } : {}), ...(notice ? { notice } : {}), context: job.context, previousTaskId: job.previousTaskId };
     out.write(opts.json ? JSON.stringify(receipt) + '\n' : `${created ? 'Delegated' : 'Existing task'} ${id} to ${job.role ?? job.executor} (${job.executor}/${job.integration}).\n${notice ? `${notice}\n` : ''}Use tasks ${id}, wait ${id}, or watch ${id} with this parent session.\n`);
     return 0;
   } catch (error) {

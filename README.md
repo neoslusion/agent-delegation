@@ -55,7 +55,7 @@ Other local coding harnesses can invoke the runner or load the skill if they sup
 | Codex | `codex exec --json` | App Server | Structured output, resume, steering and interrupt on App Server. |
 | Claude Code | `claude --print --output-format stream-json` | Agent SDK | Structured output, resume, steering, interrupt and an optional Claude `advisor`. |
 | OpenCode | `opencode run --format json` | none | Starter executor; no schema-constrained output. |
-| agy | headless `stream-json` | Antigravity ACP | Opt-in; consumer-plan policy warning and a separate ACP runtime. |
+| agy | headless `stream-json` | Antigravity ACP | Separate ACP runtime; invokes the unmodified official binary/runtime. |
 
 All four providers also expose an opt-in `acp` route through a shared client. See [ACP workers](docs/acp-workers.md) for bridge setup and validation.
 
@@ -106,8 +106,9 @@ advisor, explorer, monitor and reviewer roles suppress bypass even when it is su
 claims are not acceptance. Read [security and trust boundaries](docs/security.md) before running in
 a checkout you did not author.
 
-agy is opt-in because Google's consumer-plan policy does not support wrapping it in third-party
-coding agents. Use it only with a Gemini API key or Enterprise login.
+Google's updated Antigravity Terms of Service permit invoking the unmodified official `agy` CLI
+and ACP runtime from third-party orchestrators, while prohibiting credential/OAuth extraction,
+raw model proxying, or account sharing.
 
 ## Documentation
 

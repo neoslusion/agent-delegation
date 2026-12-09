@@ -358,6 +358,26 @@ test('delegate --check is repeatable, validates bounds, and follow-ups inherit c
   assert.match((await command(ctx, ['delegate', 'bad timeout', '--executor', 'claude', '--check-timeout-ms', '0', '--json'])).error, /positive integer/);
 });
 
+test('follow-ups keep the previous task\'s write permission', async () => {
+  const c = fixture();
+  const env = { ...c.env, CLAUDE_BINARY: join(import.meta.dirname, 'fixtures/fake-executor.mjs') };
+  const ctx = { ...c, env };
+  const first = await command(ctx, ['delegate', 'write it', '--executor', 'claude', '--approve-all', '--json']);
+  assert.equal(first.code, 0, first.error);
+  const firstId = first.json().taskId;
+  assert.equal(readJobFile(c.root, firstId).write, true);
+  assert.equal((await command(ctx, ['wait', firstId, '--json'])).code, 0);
+  const followUp = await command(ctx, ['follow-up', firstId, 'fix it', '--json']);
+  assert.equal(followUp.code, 0, followUp.error);
+  assert.equal(readJobFile(c.root, followUp.json().taskId).write, true);
+
+  const readOnly = await command(ctx, ['delegate', 'look', '--executor', 'claude', '--json']);
+  const readOnlyId = readOnly.json().taskId;
+  assert.equal((await command(ctx, ['wait', readOnlyId, '--json'])).code, 0);
+  const readOnlyFollowUp = await command(ctx, ['follow-up', readOnlyId, 'look again', '--json']);
+  assert.equal(readJobFile(c.root, readOnlyFollowUp.json().taskId).write, false);
+});
+
 test('cancel stops a running acceptance command and skips remaining checks', async () => {
   const c = fixture();
   c.env.CLAUDE_BINARY = join(import.meta.dirname, 'fixtures/fake-executor.mjs');

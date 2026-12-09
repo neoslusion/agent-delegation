@@ -88,7 +88,7 @@ test('a concurrent retry launches once; changing the assignment under its reques
   assert.match(changed.error, /different assignment or route/);
 });
 
-test('same-provider follow-up keeps the native session, model and pinned context, without carrying approval', async () => {
+test('same-provider follow-up keeps the native session, model, write permission and pinned context', async () => {
   const c = fixture();
   const context = createTaskContext(c.root, { objective: 'original objective', decisions: ['pinned decision'] });
   const first = await command(c, ['delegate', '--executor', 'codex', '--model', 'worker-model', '--context-id', context.id, '--context-revision', '1', '--approve-all', '--wait', '--json', 'hello']);
@@ -102,10 +102,14 @@ test('same-provider follow-up keeps the native session, model and pinned context
   assert.equal(snapshot.task.conversationId, 'codex-conv');
   assert.ok(capture.args.includes('resume'));
   assert.ok(capture.args.includes('worker-model'));
-  assert.ok(!capture.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(capture.args.includes('--dangerously-bypass-approvals-and-sandbox'));
   assert.equal(snapshot.task.context.revision, 1);
   assert.match(capture.prompt, /pinned decision/);
   assert.doesNotMatch(capture.prompt, /later decision/);
+  const readOnly = await command(c, ['follow-up', snapshot.taskId, '--no-approve-all', '--wait', '--json', 'inspect only']);
+  assert.equal(readOnly.code, 0, readOnly.error);
+  const readOnlyCapture = JSON.parse(readFileSync(c.env.FAKE_EXECUTOR_CAPTURE));
+  assert.ok(!readOnlyCapture.args.includes('--dangerously-bypass-approvals-and-sandbox'));
 });
 
 test('switching providers creates a portable evidence handoff and uses the target model', async () => {
@@ -114,7 +118,7 @@ test('switching providers creates a portable evidence handoff and uses the targe
   const first = await command(c, ['delegate', '--executor', 'codex', '--model', 'source-model', '--approve-all', '--wait', '--json', 'implement']);
   assert.equal(first.code, 0, first.error);
   mutateJob(c.root, first.json().taskId, job => ({ ...job, result: { ...job.result, changedFiles: ['hello.mjs'], structuredOutput: { checks: ['node hello.mjs passed'], blockers: ['pending review'] } } }));
-  const next = await command(c, ['follow-up', first.json().taskId, '--executor', 'claude', '--wait', '--json', 'review changes']);
+  const next = await command(c, ['follow-up', first.json().taskId, '--executor', 'claude', '--no-approve-all', '--wait', '--json', 'review changes']);
   assert.equal(next.code, 0, next.error);
   const capture = JSON.parse(readFileSync(c.env.FAKE_EXECUTOR_CAPTURE));
   assert.ok(capture.args.includes('target-model'));

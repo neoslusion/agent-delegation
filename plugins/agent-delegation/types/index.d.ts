@@ -84,6 +84,12 @@ export type WorkerTaskView = {
   startedMs: number;
   finishedMs: number;
   workspace: string;
+  parentWorkspace?: string;
+  lastActivity?: string;
+  changedFiles?: string[];
+  worktreeStatus?: string;
+  worktreePath?: string;
+  canInterrupt?: boolean;
   checks: { command?: string; exitCode?: number; timedOut?: boolean }[];
   passed: number;
   checkFailed: boolean;
@@ -96,6 +102,8 @@ export type WorkersViewState = {
   openTaskId: string;
   tasks: WorkerTaskView[];
   nowMs: number;
+  actionStatus?: string;
+  actionBusy?: boolean;
 };
 
 declare module 'claude-code' {

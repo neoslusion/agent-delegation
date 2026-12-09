@@ -136,10 +136,7 @@ export async function providerReadiness(executor, integration, { cwd, env = proc
   const report = { executor, integration, binary, available: acp ? acp.available : Boolean(binary),
     protocolVerified: false, authenticated: null, models: null, modelAccessVerified: false, capabilities,
     probeIntegration: acp ? 'acp' : executor === 'codex' ? 'app-server' : executor === 'claude' ? 'agent-sdk' : integration,
-    ...(runtime ? { runtime } : {}),
-    // Google's FAQ and a Google forum moderator (discuss.ai.google.dev/t/187241, 2026-10-08) say third-party agents
-    // orchestrating agy under a consumer login is unsupported and can trigger account suspension.
-    ...(executor === 'agy' ? { policy: 'Google does not support orchestrating agy from third-party coding agents under a consumer (Free/Pro/Ultra) login and may suspend the account. Use a Gemini API key or Enterprise login, or another executor.' } : {}) };
+    ...(runtime ? { runtime } : {}) };
   if (!report.available) return { ...report, hint: acp?.hint ?? `Install ${executor} or set ${executor.toUpperCase()}_BINARY.` };
   if (!probe) return { ...report, hint: 'Executable found; use providers --probe to check the supported interface. Model access is verified only by a completed task.' };
   try {

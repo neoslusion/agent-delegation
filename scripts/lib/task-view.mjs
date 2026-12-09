@@ -1,7 +1,10 @@
-import { listJobs } from './state.mjs';
-import { listSupervisors } from './supervisor-state.mjs';
+import { join } from 'node:path';
+import { listJobs, readJobFile } from './state.mjs';
+import { listSupervisors, readSupervisor } from './supervisor-state.mjs';
 import { readTaskEvents } from './task-events.mjs';
 import { resolveResultJob } from './job-control.mjs';
+import { artifactId } from './artifact-store.mjs';
+import { waitForChange } from './fs-watch.mjs';
 
 export const TERMINAL_TASKS = new Set(['completed', 'failed', 'cancelled']);
 
@@ -32,17 +35,44 @@ export function taskSnapshot(root, task, records) {
   };
 }
 
+// Fast O(1) lookup for an exact non-supervisor task ID without reading every record on disk.
+// Falls back to visibleTasks() for prefixes, supervisors (which need child aggregation), or misses.
+export function fastSelectTask(root, sessionId, id, all = false) {
+  if (!sessionId && !all) throw new Error('Use --session-id ID or --all to select terminal tasks');
+  if (typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id)) {
+    const job = readJobFile(root, id);
+    if (job && job.kind !== 'run') {
+      const visible = all || job.sessionId === sessionId
+        || (job.supervisorId && readSupervisor(root, job.supervisorId)?.sessionId === sessionId);
+      if (visible) return taskSnapshot(root, job, []);
+    }
+  }
+  return selectTask(root, visibleTasks(root, sessionId, all), id);
+}
+
 export function selectTask(root, records, id) {
   return taskSnapshot(root, resolveResultJob(records, id), records);
 }
 
+function taskWatchDirs(root, taskIds) {
+  const dirs = [join(root, 'jobs'), join(root, 'events')];
+  for (const id of taskIds) {
+    try { dirs.push(join(root, 'events', artifactId(id))); } catch {}
+  }
+  return dirs;
+}
+
 export async function waitForTask(root, sessionId, id, { timeoutMs = 60000 } = {}) {
   const deadline = Date.now() + timeoutMs;
+  const initial = fastSelectTask(root, sessionId, id);
+  const taskId = initial.taskId;
+  if (initial.ready || Date.now() >= deadline) return { ...initial, waitTimedOut: !initial.ready };
+  const dirs = taskWatchDirs(root, [taskId]);
+  if (initial.task.kind === 'run') dirs.push(join(root, 'supervisor'));
   while (true) {
-    const records = visibleTasks(root, sessionId);
-    const snapshot = selectTask(root, records, id);
+    await waitForChange(dirs, { timeoutMs: Math.max(0, deadline - Date.now()), fallbackMs: 500 });
+    const snapshot = fastSelectTask(root, sessionId, taskId);
     if (snapshot.ready || Date.now() >= deadline) return { ...snapshot, waitTimedOut: !snapshot.ready };
-    await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
   }
 }
 
@@ -54,20 +84,24 @@ function workerExited(pid) {
 // Unbounded on purpose: a host runs this as a background command whose exit re-invokes the parent,
 // so it must return only when the parent has something to act on, never on a polling budget.
 export async function waitForWake(root, sessionId, id) {
+  const resolved = fastSelectTask(root, sessionId, id);
+  const taskId = resolved.taskId;
+  const dirs = taskWatchDirs(root, [taskId]);
+  if (resolved.task.kind === 'run') dirs.push(join(root, 'supervisor'));
   while (true) {
-    const snapshot = wakeState(root, sessionId, id);
+    const snapshot = wakeState(root, sessionId, taskId);
     if (snapshot) return snapshot;
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await waitForChange(dirs, { fallbackMs: 500 });
   }
 }
 
 // The task's snapshot once the parent has something to act on (result, needs input, lost worker), else null.
 function wakeState(root, sessionId, id) {
-  const snapshot = selectTask(root, visibleTasks(root, sessionId), id);
+  const snapshot = fastSelectTask(root, sessionId, id);
   if (snapshot.ready || snapshot.attentionRequired) return { ...snapshot, waitTimedOut: false };
   if (!workerExited(snapshot.task.workerPid)) return null;
   // Re-read so a worker that recorded its result just before exiting is not reported as lost.
-  const latest = selectTask(root, visibleTasks(root, sessionId), id);
+  const latest = fastSelectTask(root, sessionId, id);
   return { ...latest, waitTimedOut: false, workerExited: !latest.ready };
 }
 
@@ -75,18 +109,21 @@ function wakeState(root, sessionId, id) {
 // input or lost its worker (it cannot finish without the parent). With `any`, the first task to wake ends the
 // wait. Entries are compact on purpose; read a full result with `tasks ID`.
 export async function waitForWakeAll(root, sessionId, ids, { any = false } = {}) {
-  for (const id of ids) selectTask(root, visibleTasks(root, sessionId), id);
+  const resolved = ids.map(id => fastSelectTask(root, sessionId, id));
+  const resolvedIds = resolved.map(item => item.taskId);
+  const dirs = taskWatchDirs(root, resolvedIds);
+  if (resolved.some(item => item.task.kind === 'run')) dirs.push(join(root, 'supervisor'));
   while (true) {
-    const states = ids.map(id => [id, wakeState(root, sessionId, id)]);
+    const states = resolvedIds.map(id => [id, wakeState(root, sessionId, id)]);
     const woken = states.filter(([, state]) => state);
     const urgent = woken.some(([, state]) => state.attentionRequired || state.workerExited);
-    if (urgent || (any ? woken.length > 0 : woken.length === ids.length)) {
+    if (urgent || (any ? woken.length > 0 : woken.length === resolvedIds.length)) {
       const tasks = states.map(([id, state]) => state
         ? { taskId: state.taskId, status: state.status, workState: state.workState, attentionRequired: state.attentionRequired, ...(state.workerExited ? { workerExited: true } : {}), ...(checkFailed(state.task) ? { checkFailed: true } : {}), ...(state.task.errorMessage ? { error: short(state.task.errorMessage, 300) } : {}) }
         : { taskId: id, status: 'running', workState: 'working', pending: true });
-      return { tasks, waitTimedOut: false, allReady: !urgent && woken.length === ids.length };
+      return { tasks, waitTimedOut: false, allReady: !urgent && woken.length === resolvedIds.length };
     }
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await waitForChange(dirs, { fallbackMs: 500 });
   }
 }
 

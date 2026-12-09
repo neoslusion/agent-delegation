@@ -660,3 +660,70 @@ test('no workers line exceeds bodyColumns minus the border, and the band sketch 
   console.log('=== END BAND SKETCH ===');
   await ui.unmount();
 });
+
+test('expanded running task shows live activity, changed files, and inline interrupt/cancel controls', async ($, on) => {
+  const ran: string[][] = [];
+  const { clock } = setup(on, [
+    file('gemini-plugin-cc', job({
+      id: 'task-live',
+      status: 'running',
+      phase: 'running',
+      lastActivity: 'tool: edit_file',
+      lastActivityAt: iso(-5000),
+      capabilities: { interrupt: true },
+      result: { changedFiles: ['src/app.ts', 'src/util.ts'] },
+    })),
+  ]);
+  on('process.run', async (_, e) => {
+    ran.push([...e.argv]);
+    return {
+      value: { exitCode: 0, stdout: 'Cancelled job task-live\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    };
+  });
+  await start($);
+  const ui = await mountBand($);
+  await firstTick(clock);
+
+  await ui.press({ key: 'task:task-live' });
+  expect(await ui.find({ type: 'Text', text: /activity\s+tool: edit_file/ })).toBeDefined();
+  expect(await ui.find({ type: 'Text', text: /files\s+2 changed: app\.ts, util\.ts/ })).toBeDefined();
+  expect((await buttons(ui)).some(b => b.key === 'action:interrupt:task-live')).toBe(true);
+  expect((await buttons(ui)).some(b => b.key === 'action:cancel:task-live')).toBe(true);
+
+  await ui.press({ key: 'action:cancel:task-live' });
+  expect(ran.some(argv => argv.includes('cancel') && argv.includes('task-live'))).toBe(true);
+  await ui.unmount();
+});
+
+test('expanded finished worktree task exposes apply and discard buttons', async ($, on) => {
+  const ran: string[][] = [];
+  const { clock } = setup(on, [
+    file('gemini-plugin-cc', job({
+      id: 'task-wt',
+      status: 'completed',
+      phase: 'done',
+      completedAt: iso(-5000),
+      parentWorkspaceRoot: 'C:/repos/gemini-plugin-cc',
+      workspaceRoot: 'C:/tmp/wt/worker',
+      worktree: { status: 'active', worktreePath: 'C:/tmp/wt/worker' },
+    })),
+  ]);
+  on('process.run', async (_, e) => {
+    ran.push([...e.argv]);
+    return {
+      value: { exitCode: 0, stdout: 'Applied 1 file(s) from task-wt.\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    };
+  });
+  await start($);
+  const ui = await mountBand($);
+  await firstTick(clock);
+
+  await ui.press({ key: 'task:task-wt' });
+  expect(await ui.find({ type: 'Text', text: /worktree\s+active/ })).toBeDefined();
+  expect((await buttons(ui)).some(b => b.key === 'action:apply:task-wt')).toBe(true);
+  expect((await buttons(ui)).some(b => b.key === 'action:discard:task-wt')).toBe(true);
+
+  await ui.press({ key: 'action:apply:task-wt' });
+  expect(ran.some(argv => argv.includes('apply') && argv.includes('task-wt') && argv.includes('C:/repos/gemini-plugin-cc'))).toBe(true);
+  await ui.unmount();
+});

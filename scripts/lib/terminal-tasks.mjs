@@ -1,8 +1,10 @@
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs, rejectUnsupported } from './args.mjs';
 import { taskRoot, taskSession } from './task-api.mjs';
 import { readTaskEvents } from './task-events.mjs';
-import { visibleTasks, selectTask, waitForTask, waitForWake, waitForWakeAll, renderTaskList, renderTaskSnapshot, briefTask, renderBrief } from './task-view.mjs';
+import { artifactId } from './artifact-store.mjs';
+import { waitForChange } from './fs-watch.mjs';
+import { visibleTasks, selectTask, fastSelectTask, waitForTask, waitForWake, waitForWakeAll, renderTaskList, renderTaskSnapshot, briefTask, renderBrief } from './task-view.mjs';
 
 export function waitBudget(value, fallback = 60000) {
   const number = value === undefined ? fallback : Number(value);
@@ -21,16 +23,21 @@ export async function runTerminalTasks(command, argv, context = {}) {
     if (command !== 'wait' && positionals.length > 1) throw new Error(`${command} accepts at most one task ID`);
     const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
     const root = taskRoot(cwd, env), sessionId = opts['session-id'] ?? taskSession(env);
-    const records = visibleTasks(root, sessionId, opts.all === true);
     if (command === 'tasks') {
       if (opts.brief && !positionals.length) throw new Error('--brief requires a task ID');
       if (opts.brief) {
-        const brief = briefTask(selectTask(root, records, positionals[0]), cwd);
+        const brief = briefTask(fastSelectTask(root, sessionId, positionals[0], opts.all === true), cwd);
         out.write((opts.json ? JSON.stringify(brief) : renderBrief(brief)) + '\n');
         return 0;
       }
-      const snapshot = positionals.length ? selectTask(root, records, positionals[0]) : { tasks: records.map(task => selectTask(root, records, task.id)), count: records.length, sessionId };
-      out.write((opts.json ? JSON.stringify(snapshot) : positionals.length ? renderTaskSnapshot(snapshot) : renderTaskList(root, records)) + '\n');
+      if (positionals.length) {
+        const snapshot = fastSelectTask(root, sessionId, positionals[0], opts.all === true);
+        out.write((opts.json ? JSON.stringify(snapshot) : renderTaskSnapshot(snapshot)) + '\n');
+        return 0;
+      }
+      const records = visibleTasks(root, sessionId, opts.all === true);
+      const snapshot = { tasks: records.map(task => selectTask(root, records, task.id)), count: records.length, sessionId };
+      out.write((opts.json ? JSON.stringify(snapshot) : renderTaskList(root, records)) + '\n');
       return 0;
     }
     if (command === 'wait') {
@@ -47,16 +54,18 @@ export async function runTerminalTasks(command, argv, context = {}) {
     if (opts.after !== undefined && !positionals.length) throw new Error('--after requires a single task ID');
     const after = Number(opts.after ?? 0);
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('Event cursor must be a nonnegative integer');
-    const taskId = positionals.length ? selectTask(root, records, positionals[0]).taskId : null;
+    const initialRecords = positionals.length ? null : visibleTasks(root, sessionId);
+    const taskId = positionals.length ? fastSelectTask(root, sessionId, positionals[0]).taskId : null;
     const timeoutMs = waitBudget(opts['timeout-ms']), deadline = Date.now() + timeoutMs;
-    const cursors = {}, known = new Set(records.map(task => task.id));
+    const cursors = {}, known = new Set(taskId ? [taskId] : initialRecords.map(task => task.id));
     let stopped = false, ended = false;
     const stop = () => { stopped = true; };
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
     try {
       do {
-        const current = visibleTasks(root, sessionId);
-        const selected = taskId ? [selectTask(root, current, taskId)] : current.map(task => selectTask(root, current, task.id));
+        const selected = taskId
+          ? [fastSelectTask(root, sessionId, taskId)]
+          : (() => { const current = visibleTasks(root, sessionId); return current.map(task => selectTask(root, current, task.id)); })();
         let backlog = false;
         for (const snapshot of selected) {
           const id = snapshot.taskId;
@@ -71,7 +80,12 @@ export async function runTerminalTasks(command, argv, context = {}) {
         }
         ended = selected.length > 0 && selected.every(snapshot => snapshot.ready && snapshot.terminalEventSequence) && !backlog;
         if (ended || stopped || Date.now() >= deadline) break;
-        await new Promise(resolve => setTimeout(resolve, Math.min(backlog ? 10 : 250, Math.max(0, deadline - Date.now()))));
+        if (backlog) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(10, Math.max(0, deadline - Date.now()))));
+        } else {
+          const watchDirs = [join(root, 'jobs'), join(root, 'events'), ...selected.map(s => join(root, 'events', artifactId(s.taskId)))];
+          await waitForChange(watchDirs, { timeoutMs: Math.max(0, deadline - Date.now()), fallbackMs: 500 });
+        }
       } while (true);
     } finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
     out.write(opts.json ? JSON.stringify({ type: 'watch.end', watchTimedOut: !ended && !stopped, stopped, cursors }) + '\n' : `Watch ${stopped ? 'stopped' : ended ? 'complete' : 'timed out'}; tasks are unchanged.\n`);

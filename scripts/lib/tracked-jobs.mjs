@@ -5,6 +5,7 @@ import { isoNow, generateJobId, mutateJob, readJobFile, resolveJobLogFile, upser
 import { appendTaskEvent } from './task-events.mjs';
 import { MODEL_UNAVAILABLE } from './executors/opencode.mjs';
 import { terminateProcess } from './executors/cli-process.mjs';
+import { listWorktreeChangedFiles } from './task-worktree.mjs';
 
 export const DEFAULT_CHECK_TIMEOUT_MS = 600000;
 const CHECK_TAIL_LINES = 40;
@@ -218,6 +219,10 @@ export async function runTrackedJob({ root, job, run }) {
     const result = await run(createProgressReporter(root, job));
     const persisted = readJobFile(root, job.id);
     if (persisted?.status === 'cancelled') return persisted;
+    if (job.worktree?.worktreePath && result && typeof result === 'object') {
+      const wtFiles = listWorktreeChangedFiles(job.worktree);
+      if (wtFiles.length) result.changedFiles = [...new Set([...(result.changedFiles ?? []), ...wtFiles])];
+    }
     const workerStatus = result?.status ?? 'completed';
     if (!['completed', 'failed', 'cancelled'].includes(workerStatus)) throw new Error(`Invalid task terminal status: ${workerStatus}`);
     let status = workerStatus;

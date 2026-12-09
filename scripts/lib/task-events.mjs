@@ -5,17 +5,30 @@ import { writeJsonAtomic, ensureDir } from './fs.mjs';
 import { isoNow } from './state.mjs';
 import { artifactId, withArtifactLock } from './artifact-store.mjs';
 import { withLock } from './lock.mjs';
+import { waitForChange } from './fs-watch.mjs';
 
 const directory = (root, id) => join(root, 'events', artifactId(id));
 const IMPORTANT = new Set(['task.completed', 'task.failed', 'task.cancelled', 'task.input_required', 'permission.denied', 'monitor.result']);
+const EVENT_CACHE = new Map();
+const MAX_EVENT_CACHE = 4096;
+
+function readEventFile(file) {
+  const cached = EVENT_CACHE.get(file);
+  if (cached) return cached;
+  const parsed = JSON.parse(readFileSync(file, 'utf8'));
+  if (EVENT_CACHE.size >= MAX_EVENT_CACHE) EVENT_CACHE.delete(EVENT_CACHE.keys().next().value);
+  EVENT_CACHE.set(file, parsed);
+  return parsed;
+}
 
 export function readTaskEvents(root, id, after = 0) {
   if (!Number.isSafeInteger(after) || after < 0) throw new Error('Event cursor must be a nonnegative integer');
+  const dir = directory(root, id);
   let names;
-  try { names = readdirSync(directory(root, id)); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  try { names = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   return names.filter(name => /^\d+\.json$/.test(name) && Number(name.slice(0, -5)) > after)
     .sort((a, b) => Number(a.slice(0, -5)) - Number(b.slice(0, -5)))
-    .map(name => JSON.parse(readFileSync(join(directory(root, id), name), 'utf8')));
+    .map(name => readEventFile(join(dir, name)));
 }
 
 export function appendTaskEvent(root, id, type, data = {}, fs) {
@@ -41,10 +54,11 @@ export function appendTaskEvent(root, id, type, data = {}, fs) {
 
 export async function waitTaskEvents(root, id, after = 0, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
+  const dir = directory(root, id);
   while (true) {
     const events = readTaskEvents(root, id, after);
     if (events.length || Date.now() >= deadline) return { events, cursor: events.at(-1)?.sequence ?? after, waitTimedOut: !events.length };
-    await new Promise(resolve => setTimeout(resolve, Math.min(250, deadline - Date.now())));
+    await waitForChange([dir, join(root, 'events')], { timeoutMs: Math.max(0, deadline - Date.now()), fallbackMs: 500 });
   }
 }
 

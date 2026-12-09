@@ -99,14 +99,17 @@ export function upsertJob(root, job) {
     writeJobFile(root, next);
     return next;
   });
-  // Terminal dispatches retain their result and retry identity across later tasks.
-  const finished = listJobs(root).filter(j => !j.dispatchFingerprint && ['completed', 'failed', 'cancelled'].includes(j.status));
-  const dropped = finished.slice(MAX_JOBS);
-  for (const old of dropped) {
-    try {
-      rmSync(resolveJobFile(root, old.id), { force: true });
-      rmSync(resolveJobLogFile(root, old.id), { force: true });
-    } catch {}
+  // Terminal dispatches retain their result and retry identity across later tasks;
+  // only prune legacy non-dispatched records when one enters a terminal state.
+  if (!merged.dispatchFingerprint && ['completed', 'failed', 'cancelled'].includes(merged.status)) {
+    const finished = listJobs(root).filter(j => !j.dispatchFingerprint && ['completed', 'failed', 'cancelled'].includes(j.status));
+    const dropped = finished.slice(MAX_JOBS);
+    for (const old of dropped) {
+      try {
+        rmSync(resolveJobFile(root, old.id), { force: true });
+        rmSync(resolveJobLogFile(root, old.id), { force: true });
+      } catch {}
+    }
   }
   return merged;
 }

@@ -16,7 +16,7 @@ Runner: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agent-runner.mjs"`
 ## Refresh
 
 Run `models --json` with the runner and show the user, compactly:
-- one line per provider: installed or missing, auth, model count, error or policy warning (agy is opt-in);
+- one line per provider: installed or missing, auth, model count, error or policy warning;
 - the full model list per provider, with effort levels, so any of them can be chosen;
 - the current role mapping, marking `[not in catalog]` / `[effort not in catalog]`;
 - a note if `projectConfig` is set: the per-user mapping does not apply in this project.

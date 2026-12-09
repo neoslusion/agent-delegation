@@ -80,12 +80,13 @@ per-user data directory. They are not encrypted and may contain project code or 
 
 ## Provider policy
 
-Each provider controls authentication, data use and whether automation is permitted. The agy
-adapter is opt-in: Google's Antigravity FAQ says wrapping agy in third-party coding agents is not
-supported under consumer plans, and a forum moderator confirmed that orchestration under a consumer
-login can trigger account suspension. Use agy only with a Gemini API key or an Enterprise login.
-`providers` reports this as a `policy` warning. Free model tiers may train on submitted data; check
-the provider's terms before sending private code.
+Each provider controls authentication, data use and whether automation is permitted. Under
+Google's updated Antigravity Terms of Service (Section 6), invoking the unmodified official `agy`
+binary in headless CLI mode or connecting to the official Antigravity ACP runtime from third-party
+orchestrators is permitted (including on consumer plans). Extracting OAuth tokens, proxying raw
+Gemini model endpoints outside the official runtime, or sharing/pooling accounts remains
+prohibited; Antigravity enforcement is decoupled from your broader Google account. Free model tiers
+may train on submitted data; check each provider's terms before sending private code.
 
 ## Reporting
 

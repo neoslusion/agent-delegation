@@ -1,17 +1,21 @@
 #!/usr/bin/env node
+import { join } from 'node:path';
 import { readJobFile, mutateJob } from './lib/state.mjs';
 import { artifactId } from './lib/artifact-store.mjs';
 import { runForeground } from './agy-companion.mjs';
 import { appendTaskEvent } from './lib/task-events.mjs';
+import { waitForChange } from './lib/fs-watch.mjs';
 
 if (import.meta.main) {
   const [root, rawId] = process.argv.slice(2);
   const id = artifactId(rawId);
   let job;
-  for (let n = 0; n < 40; n++) {
+  const deadline = Date.now() + 2000;
+  const jobsDir = join(root, 'jobs');
+  while (true) {
     job = readJobFile(root, id);
-    if (job) break;
-    await new Promise(resolve => setTimeout(resolve, 50));
+    if (job || Date.now() >= deadline) break;
+    await waitForChange([jobsDir], { timeoutMs: Math.max(0, deadline - Date.now()), fallbackMs: 25 });
   }
   if (!job) throw new Error('Delegated task record was not published');
   if (job.status === 'queued') {

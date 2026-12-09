@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { generateJobId, isoNow } from './state.mjs';
 import { ensureDir, writeJsonAtomic } from './fs.mjs';
 import { artifactId } from './artifact-store.mjs';
+import { watchDirectory } from './fs-watch.mjs';
 
 const directory = (root, id) => join(root, 'controls', artifactId(id));
 
@@ -24,26 +25,30 @@ export function watchTaskControls(root, taskId, handlers, onEvent = () => {}) {
   const dir = directory(root, taskId);
   ensureDir(dir);
   let busy = false;
-  const timer = setInterval(async () => {
-    if (busy) return;
+  let pending = false;
+  const drain = async () => {
+    if (busy) { pending = true; return; }
     busy = true;
     try {
-      for (const name of readdirSync(dir).filter(name => /^control-[a-z0-9-]+\.json$/.test(name)).sort()) {
-        const receipt = join(dir, `${name}.receipt`);
-        try { readFileSync(receipt); continue; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-        const request = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-        let result;
-        try {
-          if (!handlers[request.type]) throw new Error(`${request.type} is unavailable for this active task`);
-          await handlers[request.type](request.message);
-          result = { status: 'accepted' };
-        } catch (error) { result = { status: 'failed', error: error.message }; }
-        writeJsonAtomic(receipt, { id: request.id, ...result, completedAt: isoNow() });
-        onEvent({ type: 'control.completed', data: { controlId: request.id, operation: request.type, ...result } });
-      }
+      do {
+        pending = false;
+        for (const name of readdirSync(dir).filter(name => /^control-[a-z0-9-]+\.json$/.test(name)).sort()) {
+          const receipt = join(dir, `${name}.receipt`);
+          try { readFileSync(receipt); continue; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          const request = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+          let result;
+          try {
+            if (!handlers[request.type]) throw new Error(`${request.type} is unavailable for this active task`);
+            await handlers[request.type](request.message);
+            result = { status: 'accepted' };
+          } catch (error) { result = { status: 'failed', error: error.message }; }
+          writeJsonAtomic(receipt, { id: request.id, ...result, completedAt: isoNow() });
+          onEvent({ type: 'control.completed', data: { controlId: request.id, operation: request.type, ...result } });
+        }
+      } while (pending);
     } catch (error) { onEvent({ type: 'control.failed', data: { error: error.message } }); }
     finally { busy = false; }
-  }, 250);
-  timer.unref();
-  return () => clearInterval(timer);
+  };
+  void drain();
+  return watchDirectory(dir, () => { void drain(); }, { fallbackMs: 500 });
 }

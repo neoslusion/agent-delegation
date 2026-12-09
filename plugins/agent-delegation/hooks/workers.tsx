@@ -31,14 +31,20 @@ type Job = {
   completedAt?: string;
   cancelledAt?: string;
   updatedAt?: string;
+  lastActivity?: string;
+  lastActivityAt?: string;
   workspaceRoot?: string;
+  parentWorkspaceRoot?: string;
+  worktree?: { worktreePath?: string; status?: string };
+  capabilities?: { interrupt?: boolean };
+  result?: { changedFiles?: string[] };
   checks?: unknown[];
   checkResults?: CheckResult[];
   errorMessage?: string | null;
   logFile?: string;
 };
 
-type Task = WorkerTaskView & { sessionId: string };
+type Task = WorkerTaskView & { sessionId: string; hasActivityAt?: boolean };
 
 type Scan = { tasks: Task[]; nowMs: number; active: number };
 type CacheEntry = { mtimeMs: number; task: Task | null };
@@ -188,6 +194,10 @@ function toTask(job: Job, sessionId: string, nowMs: number, lastEventMs: number)
   const passed = done.filter(check => check.exitCode === 0 && !check.timedOut).length;
   const error = String(job.errorMessage ?? '');
   const checkFailed = done.length > passed || /check failed/i.test(error);
+  const changedFiles = Array.isArray(job.result?.changedFiles)
+    ? job.result.changedFiles.filter((file): file is string => typeof file === 'string' && file.length > 0)
+    : [];
+  const activityMs = job.lastActivityAt ? Date.parse(String(job.lastActivityAt)) : NaN;
 
   return {
     id: String(job.id ?? ''),
@@ -198,10 +208,17 @@ function toTask(job: Job, sessionId: string, nowMs: number, lastEventMs: number)
     title: String(job.title ?? job.request ?? job.id ?? '').replace(/\s*\n\s*/g, ' ').trim(),
     status,
     phase: String(job.phase ?? (status === 'queued' ? 'queued' : 'running')),
-    lastEventMs,
+    lastEventMs: Number.isFinite(activityMs) ? activityMs : lastEventMs,
+    hasActivityAt: Number.isFinite(activityMs),
     startedMs,
     finishedMs,
     workspace: String(job.workspaceRoot ?? ''),
+    parentWorkspace: job.parentWorkspaceRoot ? String(job.parentWorkspaceRoot) : undefined,
+    lastActivity: job.lastActivity ? String(job.lastActivity) : undefined,
+    changedFiles,
+    worktreeStatus: job.worktree?.status ? String(job.worktree.status) : undefined,
+    worktreePath: job.worktree?.worktreePath ? String(job.worktree.worktreePath) : undefined,
+    canInterrupt: job.capabilities?.interrupt === true,
     checks,
     passed,
     checkFailed,
@@ -286,7 +303,7 @@ async function scanExternal($: EngineInterface, context: Ctx): Promise<Scan> {
 
     live.add(path);
     const task = toTask(job, parentId, nowMs, Date.parse(updatedAt) || file.mtimeMs || nowMs);
-    if (task?.status === 'running') task.lastEventMs = await lastEventAt($, workspace, task.id, task.lastEventMs);
+    if (task?.status === 'running' && !task.hasActivityAt) task.lastEventMs = await lastEventAt($, workspace, task.id, task.lastEventMs);
     context.cache.set(path, { mtimeMs: file.mtimeMs, task });
     if (task) tasks.push(task);
   }
@@ -331,7 +348,7 @@ function schedule($: EngineInterface, context: Ctx, delay: number): void {
         await update($, workersView, current => ({
           ...current,
           nowMs,
-          tasks: [...external.tasks.map(({ sessionId: _sessionId, ...view }) => view), ...native.map(agent => nativeTask(agent, nowMs))],
+          tasks: [...external.tasks.map(({ sessionId: _sessionId, hasActivityAt: _hasActivityAt, ...view }) => view), ...native.map(agent => nativeTask(agent, nowMs))],
         }));
       } catch {
         // A failed poll must not stop the timer chain.
@@ -359,6 +376,40 @@ export function startWorkersPolling($: EngineInterface): void {
     schedule($, ctx, ACTIVE_MS);
   } catch {
     // Timers are optional for a surface that cannot host them.
+  }
+}
+
+async function runWorkerAction(
+  $: EngineInterface,
+  task: WorkerTaskView,
+  action: 'interrupt' | 'cancel' | 'apply' | 'discard',
+): Promise<void> {
+  await update($, workersView, current => ({
+    ...current,
+    actionBusy: true,
+    actionStatus: `${action}ing ${task.id}…`,
+  }));
+  try {
+    const { root, error } = await resolveDataRoot($);
+    if (!root) throw new Error(error || 'Cannot locate plugin data directory');
+    const sessionId = (await $.env.get('AGENT_SESSION_ID')) || (await $.session.id());
+    const cwd = task.parentWorkspace || task.workspace;
+    const script = `${$.plugin.root.replace(/\\/g, '/')}/scripts/agent-runner.mjs`;
+    const argv = ['node', script, action, task.id, ...(cwd ? ['--cwd', cwd] : []), ...(sessionId ? ['--session-id', sessionId] : [])];
+    const reply = await $.process.run(argv, {
+      timeoutMs: 30000,
+      env: { AGENT_DELEGATION_DATA: root },
+    });
+    if (reply.exitCode !== 0) {
+      throw new Error((reply.stderr || reply.stdout || `${action} failed (exit ${reply.exitCode})`).trim());
+    }
+    const summary = reply.stdout.trim().split(/\r?\n/)[0] || `${action} succeeded`;
+    await update($, workersView, current => ({ ...current, actionBusy: false, actionStatus: summary }));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    await update($, workersView, current => ({ ...current, actionBusy: false, actionStatus: `error: ${detail}` }));
+  } finally {
+    refreshWorkers($);
   }
 }
 
@@ -544,19 +595,81 @@ export async function renderWorkers(
 
     if (state.openTaskId === row.task.id) {
       const task = row.task;
+      const filesPreview = task.changedFiles?.length
+        ? `${task.changedFiles.length} changed: ${task.changedFiles.slice(0, 5).map(basename).join(', ')}${task.changedFiles.length > 5 ? ` +${task.changedFiles.length - 5}` : ''}`
+        : '';
       const detail = [
         `  id        ${task.id}`,
         `  workspace ${task.workspace}`,
         `  model     ${task.model}`,
         `  effort    ${task.effort || '—'}`,
+        ...(task.lastActivity ? [`  activity  ${task.lastActivity}`] : []),
+        ...(task.worktreeStatus ? [`  worktree  ${task.worktreeStatus}${task.worktreePath ? ` (${task.worktreePath})` : ''}`] : []),
+        ...(filesPreview ? [`  files     ${filesPreview}`] : []),
         ...task.checks.map(check =>
           `  ${check.exitCode === 0 && !check.timedOut ? 'PASS' : 'FAIL'} ${check.command ?? 'check'}`),
         ...(task.error ? [`  error     ${task.error}`] : []),
         ...(task.logFile ? [`  log       ${task.logFile}`] : []),
+        ...(state.actionStatus ? [`  action    ${state.actionStatus}`] : []),
       ];
       detail.forEach((text, index) => {
         rows.push(<Text key={`detail:${task.id}:${index}`} dimColor>{short(text, maxLine)}</Text>);
       });
+
+      if (task.source !== 'native' && !state.actionBusy) {
+        const isActive = task.status === 'queued' || task.status === 'running';
+        const actions: JSX.Element[] = [];
+        if (isActive && task.canInterrupt) {
+          actions.push(
+            <Button
+              key={`action:interrupt:${task.id}`}
+              label="[Interrupt]"
+              onPress={() => { void runWorkerAction($, task, 'interrupt'); }}
+            >
+              <Text color="yellow">[Interrupt]</Text>
+            </Button>,
+          );
+        }
+        if (isActive) {
+          actions.push(
+            <Button
+              key={`action:cancel:${task.id}`}
+              label="[Cancel]"
+              onPress={() => { void runWorkerAction($, task, 'cancel'); }}
+            >
+              <Text color="red">[Cancel]</Text>
+            </Button>,
+          );
+        }
+        if (!isActive && task.worktreeStatus === 'active') {
+          actions.push(
+            <Button
+              key={`action:apply:${task.id}`}
+              label="[Apply worktree]"
+              onPress={() => { void runWorkerAction($, task, 'apply'); }}
+            >
+              <Text color="green">[Apply worktree]</Text>
+            </Button>,
+          );
+          actions.push(
+            <Button
+              key={`action:discard:${task.id}`}
+              label="[Discard worktree]"
+              onPress={() => { void runWorkerAction($, task, 'discard'); }}
+            >
+              <Text color="red">[Discard worktree]</Text>
+            </Button>,
+          );
+        }
+        if (actions.length) {
+          rows.push(
+            <Box key={`actions:${task.id}`} flexDirection="row" columnGap={2}>
+              <Text dimColor>  </Text>
+              {...actions}
+            </Box>,
+          );
+        }
+      }
     }
   }
 

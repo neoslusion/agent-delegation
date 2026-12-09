@@ -46,7 +46,7 @@ test('an MCP client sees the delegation tools, host instructions and the session
   const client = await connect(c);
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name), ['delegation_capabilities', 'delegate_task', 'task_follow_up', 'task_status', 'task_wait', 'task_steer', 'task_interrupt', 'task_cancel']);
+    assert.deepEqual(tools.map(tool => tool.name), ['delegation_capabilities', 'delegate_task', 'task_follow_up', 'task_status', 'task_wait', 'task_steer', 'task_interrupt', 'task_cancel', 'task_diff', 'task_apply', 'task_discard']);
     assert.equal(tools.find(tool => tool.name === 'delegate_task').annotations.readOnlyHint, false);
     assert.match(client.getInstructions(), /wakeCommand/);
     // Briefs go inline: a brief file leaves only a pointer in the task record.

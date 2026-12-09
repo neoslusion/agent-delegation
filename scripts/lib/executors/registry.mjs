@@ -2,14 +2,17 @@ import { agyExecutor } from './agy.mjs';
 import { codexExecutor } from './codex.mjs';
 import { claudeExecutor } from './claude.mjs';
 import { opencodeExecutor } from './opencode.mjs';
-import { runCodexAppServer } from './codex-app-server.mjs';
-import { runClaudeAgentSdk } from './claude-agent-sdk.mjs';
-import { runAcpProvider } from './acp.mjs';
 import { executorCapabilities, requireCapabilities } from './capabilities.mjs';
 import { acpAvailability } from '../provider-readiness.mjs';
 
 const REGISTRY = { agy: agyExecutor, codex: codexExecutor, claude: claudeExecutor, opencode: opencodeExecutor };
-const RICH_RUNNERS = { 'app-server': runCodexAppServer, 'agent-sdk': runClaudeAgentSdk };
+// Lazy-load rich transport adapters on demand so fast CLI commands never parse
+// unused RPC / SDK modules at startup.
+const RICH_LOADERS = {
+  'app-server': () => import('./codex-app-server.mjs').then(m => m.runCodexAppServer),
+  'agent-sdk': () => import('./claude-agent-sdk.mjs').then(m => m.runClaudeAgentSdk),
+  acp: () => import('./acp.mjs').then(m => m.runAcpProvider),
+};
 
 function acpPreflight(id, options) {
   const report = acpAvailability(id, options);
@@ -34,14 +37,14 @@ export function get(id, integration = 'cli') {
     throw new Error(`${id} does not support integration ${integration} (supported: ${executor.integrations.join(', ')})`);
   }
   if (integration === 'cli') return { ...executor, capabilities };
-  const run = integration === 'acp' ? (input, context) => runAcpProvider(id, input, context) : RICH_RUNNERS[integration];
   return {
     ...executor,
     capabilities,
     preflight: integration === 'acp' ? options => acpPreflight(id, options) : executor.preflight,
-    runTask: (input, context) => {
+    runTask: async (input, context) => {
       requireCapabilities(id, { ...input.options, integration });
-      return run(input, context);
+      const runner = await RICH_LOADERS[integration]();
+      return integration === 'acp' ? runner(id, input, context) : runner(input, context);
     },
   };
 }

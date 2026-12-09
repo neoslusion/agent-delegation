@@ -52,7 +52,7 @@ const ROUTE = {
 };
 const CHECKS = { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 500 }, description: 'Acceptance commands the runner itself executes after a completed worker, in order. The task fails if any command exits nonzero or times out.' };
 const option = (flag, value) => value === undefined || value === null || value === '' ? [] : [flag, String(value)];
-const routeArgs = a => [...option('--role', a.role), ...option('--executor', a.executor), ...option('--integration', a.integration), ...option('--model', a.model), ...option('--effort', a.effort), ...option('--request-id', a.requestId), ...(a.approveAll === true ? ['--approve-all'] : []), ...option('--timeout-ms', a.timeoutMs), ...(a.checks ?? []).flatMap(check => ['--check', check])];
+const routeArgs = a => [...option('--role', a.role), ...option('--executor', a.executor), ...option('--integration', a.integration), ...option('--model', a.model), ...option('--effort', a.effort), ...option('--request-id', a.requestId), ...(a.approveAll === true ? ['--approve-all'] : []), ...(a.worktree === true ? ['--worktree'] : []), ...option('--timeout-ms', a.timeoutMs), ...(a.checks ?? []).flatMap(check => ['--check', check])];
 const annotations = (readOnlyHint, destructiveHint, idempotentHint) => ({ readOnlyHint, destructiveHint, idempotentHint, openWorldHint: !readOnlyHint });
 
 const TOOLS = [
@@ -60,8 +60,8 @@ const TOOLS = [
     description: 'Show the project routing configuration (roles, executors, automation limits), executor availability, and the parent session and state root this server uses.',
     properties: {} },
   { name: 'delegate_task', title: 'Delegate a task', annotations: annotations(false, true, false), required: ['task'], wake: true,
-    description: 'Start one bounded task on an external worker and return immediately with its taskId and a wakeCommand. The worker sees only this brief, not your conversation. Route with role, or override executor/model. Start the wakeCommand in the background and end your turn rather than polling.',
-    properties: { task: string('Complete brief, inline (not a path to a brief file): objective, relevant context, owned files, constraints and acceptance criteria.'), ...ROUTE, checks: CHECKS },
+    description: 'Start one bounded task on an external worker and return immediately with its taskId and a wakeCommand. The worker sees only this brief, not your conversation. Pass worktree=true to isolate edits in a git worktree (inspect with task_diff, integrate with task_apply or task_discard). Start the wakeCommand in the background and end your turn rather than polling.',
+    properties: { task: string('Complete brief, inline (not a path to a brief file): objective, relevant context, owned files, constraints and acceptance criteria.'), ...ROUTE, worktree: { type: 'boolean', description: 'Run this worker in an isolated git worktree at HEAD so parallel edits never touch your working tree.' }, checks: CHECKS },
     argv: a => ['delegate', ...routeArgs(a), '--', a.task] },
   { name: 'task_follow_up', title: 'Follow up a finished task', annotations: annotations(false, true, false), required: ['taskId', 'task'], wake: true,
     description: 'Continue a finished task as a new task. The same provider reuses its native session; a different executor or fresh=true receives a portable handoff of the previous result. Returns a new taskId and wakeCommand.',
@@ -86,6 +86,17 @@ const TOOLS = [
   { name: 'task_cancel', title: 'Cancel a task', annotations: annotations(false, true, true), required: ['taskId'],
     description: 'Terminate an active task and its worker processes. Published results remain readable.',
     properties: { taskId: TASK_ID }, argv: a => ['cancel', a.taskId] },
+  { name: 'task_diff', title: 'Inspect worktree diff', annotations: annotations(true, false, true), required: ['taskId'],
+    description: 'Show changed files, diffstat, and unified diff for a task started with worktree=true.',
+    properties: { taskId: TASK_ID, stat: { type: 'boolean', description: 'Return only changed files and diffstat without the full patch text.' } },
+    argv: a => ['diff', a.taskId, ...(a.stat === true ? ['--stat'] : [])] },
+  { name: 'task_apply', title: 'Apply worktree patch', annotations: annotations(false, true, false), required: ['taskId'],
+    description: 'Atomically apply a finished worktree task patch into the parent working tree and clean up the worktree.',
+    properties: { taskId: TASK_ID, keep: { type: 'boolean', description: 'Keep the worktree directory after applying.' } },
+    argv: a => ['apply', a.taskId, ...(a.keep === true ? ['--keep'] : [])] },
+  { name: 'task_discard', title: 'Discard worktree', annotations: annotations(false, true, true), required: ['taskId'],
+    description: 'Discard a finished worktree task and remove its isolated worktree without modifying the parent working tree.',
+    properties: { taskId: TASK_ID }, argv: a => ['discard', a.taskId] },
 ];
 
 const ADVISOR_TOOLS = [{ name: ADVISOR_TOOL, title: 'Consult the advisor', annotations: annotations(true, false, false),
@@ -142,6 +153,10 @@ export function compactTask(data, project) {
   const { task, ...snapshot } = data;
   const compact = Object.fromEntries(TASK_FIELDS.filter(key => task[key] !== undefined && task[key] !== null).map(key => [key, task[key]]));
   compact.title = String(task.title ?? '').slice(0, 120);
+  if (task.worktree) {
+    compact.worktree = { path: task.worktree.worktreePath, baseCommit: task.worktree.baseCommit, status: task.worktree.status };
+  }
+  if (task.lastActivity) compact.lastActivity = task.lastActivity;
   if (task.result) {
     const { status, error, usage, notice } = task.result;
     const changedFiles = relativeChangedFiles(task.result.changedFiles, project);

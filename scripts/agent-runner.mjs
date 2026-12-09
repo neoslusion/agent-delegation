@@ -1,30 +1,21 @@
 #!/usr/bin/env node
-import { runMain as runCompanion } from './agy-companion.mjs';
 import { resolve } from 'node:path';
-import { readFileSafe } from './lib/fs.mjs';
-import { runSupervisor } from './lib/supervisor.mjs';
 import { parseArgs, rejectUnsupported, wantsHelp } from './lib/args.mjs';
-import { loadDelegationConfig, resolveRoute } from './lib/delegation-config.mjs';
-import { configureProject, launchHost, launchSpec } from './lib/orchestration.mjs';
-import { TASK_COMMANDS, runTaskApi, taskRoot, taskSession } from './lib/task-api.mjs';
-import { visibleTasks, selectTask } from './lib/task-view.mjs';
-import { runTerminalTasks } from './lib/terminal-tasks.mjs';
-import { runDispatch } from './lib/task-dispatch.mjs';
-import { runAcpSetup } from './lib/acp-setup.mjs';
-import { runTaskDoctor } from './lib/task-doctor.mjs';
-import { runProviderReadiness } from './lib/provider-readiness.mjs';
-import { runModels } from './lib/model-config.mjs';
+
+const TASK_COMMANDS = ['context-create', 'context-show', 'context-update', 'events', 'notifications', 'steer', 'interrupt'];
 
 export async function runMain(argv, context = {}) {
   const [command, ...rest] = argv;
   if (command === undefined || command === 'help' || wantsHelp(argv)) return printHelp(context.out ?? process.stdout);
-  if (command === 'doctor') return runTaskDoctor(rest, context);
-  if (command === 'providers') return runProviderReadiness(rest, context);
-  if (command === 'models') return runModels(rest, context);
-  if (command === 'acp-setup') return runAcpSetup(rest, context);
-  if (['delegate', 'follow-up'].includes(command)) return runDispatch(command, rest, context);
-  if (['tasks', 'wait', 'watch'].includes(command)) return runTerminalTasks(command, rest, context);
-  if (TASK_COMMANDS.includes(command)) return runTaskApi(command, rest, context);
+  if (command === 'doctor') return (await import('./lib/task-doctor.mjs')).runTaskDoctor(rest, context);
+  if (command === 'providers') return (await import('./lib/provider-readiness.mjs')).runProviderReadiness(rest, context);
+  if (command === 'models') return (await import('./lib/model-config.mjs')).runModels(rest, context);
+  if (command === 'acp-setup') return (await import('./lib/acp-setup.mjs')).runAcpSetup(rest, context);
+  if (command === 'pool') return (await import('./lib/executors/rpc-pool.mjs')).runPoolCommand(rest, context);
+  if (['delegate', 'follow-up'].includes(command)) return (await import('./lib/task-dispatch.mjs')).runDispatch(command, rest, context);
+  if (['diff', 'apply', 'discard'].includes(command)) return (await import('./lib/task-worktree.mjs')).runWorktreeCommand(command, rest, context);
+  if (['tasks', 'wait', 'watch'].includes(command)) return (await import('./lib/terminal-tasks.mjs')).runTerminalTasks(command, rest, context);
+  if (TASK_COMMANDS.includes(command)) return (await import('./lib/task-api.mjs')).runTaskApi(command, rest, context);
   if (command === 'cancel') {
     try {
       const env = context.env ?? process.env;
@@ -33,7 +24,12 @@ export async function runMain(argv, context = {}) {
       rejectUnsupported(opts, ['cwd', 'session-id'], 'cancel');
       if (positionals.length !== 1) throw new Error('cancel requires one task ID');
       const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
-      const snapshot = selectTask(taskRoot(cwd, env), visibleTasks(taskRoot(cwd, env), opts['session-id'] ?? taskSession(env)), positionals[0]);
+      const [{ taskRoot, taskSession }, { fastSelectTask }, { runMain: runCompanion }] = await Promise.all([
+        import('./lib/task-api.mjs'),
+        import('./lib/task-view.mjs'),
+        import('./agy-companion.mjs'),
+      ]);
+      const snapshot = fastSelectTask(taskRoot(cwd, env), opts['session-id'] ?? taskSession(env), positionals[0]);
       return await runCompanion(['cancel', snapshot.taskId], { ...context, cwd, env, legacy: false });
     } catch (error) { (context.err ?? process.stderr).write(`error: ${error.message}\n`); return 1; }
   }
@@ -47,6 +43,7 @@ export async function runMain(argv, context = {}) {
       rejectUnsupported(opts, allowed, 'run');
       if (opts['task-file'] && positionals.length) throw new Error('Use --task-file or an inline task, not both');
       const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
+      const [{ readFileSafe }, { runSupervisor }] = await Promise.all([import('./lib/fs.mjs'), import('./lib/supervisor.mjs')]);
       const task = opts['task-file'] ? readFileSafe(resolve(cwd, opts['task-file']), { maxBytes: 2 * 1024 * 1024 }) : positionals.join(' ');
       if (!task?.trim() && !opts.resume) throw new Error('run requires a task or --task-file');
       const record = await runSupervisor({
@@ -84,6 +81,10 @@ export async function runMain(argv, context = {}) {
       const allowed = command === 'route' ? ['cwd', 'config', 'host', 'role', 'executor', 'model', 'effort', 'agent', 'integration', 'timeout-ms', 'json'] : ['cwd', 'config', 'host', 'dry-run'];
       rejectUnsupported(opts, allowed, command);
       const cwd = resolve(context.cwd ?? process.cwd(), opts.cwd ?? '.');
+      const [{ loadDelegationConfig, resolveRoute }, { configureProject, launchHost, launchSpec }] = await Promise.all([
+        import('./lib/delegation-config.mjs'),
+        import('./lib/orchestration.mjs'),
+      ]);
       if (command === 'configure') {
         out.write(JSON.stringify(configureProject({ cwd, host: opts.host, configFile: opts.config, dryRun: opts['dry-run'] }), null, 2) + '\n');
         return 0;
@@ -103,6 +104,7 @@ export async function runMain(argv, context = {}) {
       return await launchHost(spec, { cwd, env: context.env ?? process.env });
     } catch (error) { err.write(`error: ${error.message}\n`); return 1; }
   }
+  const { runMain: runCompanion } = await import('./agy-companion.mjs');
   return runCompanion(argv, { ...context, legacy: false });
 }
 
@@ -111,11 +113,13 @@ function printHelp(out) {
     'Agent Delegation: terminal orchestration inside your coding host',
     '  configure --host codex|claude [--dry-run]; start [--host HOST]',
     '  acp-setup [--check | --install] [--directory DIR] [--json]',
+    '  pool [status | stop] [--json]',
     '  doctor [ID] [--all | --repair] [--json]',
     '  providers [--role NAME | --executor PROVIDER [--model M]] [--probe] [--json]',
     '  models [list] [--no-probe]; models set ROLE --executor E [--model M | --models M1,M2,...] [--effort E] [--transport T] [--purpose P] [--fallback ROLE] [--startup lean|full]; models unset ROLE',
     '  route --role NAME --host HOST',
-    '  delegate ASSIGNMENT | --prompt-file FILE --role NAME [--executor PROVIDER --model M] [--integration ROUTE] [--approve-all] [--request-id KEY] [--timeout-ms N] [--wait] [--check "CMD"]... [--check-timeout-ms N]',
+    '  delegate ASSIGNMENT | --prompt-file FILE --role NAME [--executor PROVIDER --model M] [--integration ROUTE] [--worktree] [--approve-all] [--request-id KEY] [--timeout-ms N] [--wait] [--check "CMD"]... [--check-timeout-ms N]',
+    '  diff ID [--stat] [--json]; apply ID [--keep] [--json]; discard ID [--json]',
     '  tasks [ID] [--all]; tasks ID --brief [--json]; wait ID [--timeout-ms 60000 | --wake]; wait ID ID... --wake [--any]; watch [ID] [--after N]',
     '  follow-up ID ASSIGNMENT [--executor PROVIDER] [--timeout-ms N] [--fresh] [--wait]',
     '  steer ID MESSAGE; interrupt ID; cancel ID',

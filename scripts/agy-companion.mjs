@@ -189,6 +189,13 @@ function findResumeCandidate(root, sessionId, executor = 'agy', role, integratio
 }
 
 function buildProgressHandlers(ctx, job, progress) {
+  let lastActivityWriteMs = 0;
+  const recordActivity = label => {
+    const now = Date.now();
+    if (now - lastActivityWriteMs < 500) return;
+    lastActivityWriteMs = now;
+    progress.update({ lastActivity: String(label).slice(0, 120), lastActivityAt: new Date(now).toISOString() });
+  };
   return {
     onTaskEvent: event => {
       progress.event(event.type, event.data ?? {});
@@ -196,10 +203,18 @@ function buildProgressHandlers(ctx, job, progress) {
     },
     onProgress: (e) => {
       if (e.type === 'spawn') progress.update({ pid: e.pid, processIdentity: { pid: e.pid, binary: e.binary ?? 'unknown', startedAt: isoNow() } });
-      if (e.type === 'phase') progress.setPhase(e.phase);
-      if (e.type === 'tool') progress.event('tool.started', { name: e.name ?? 'working' });
+      if (e.type === 'phase') {
+        progress.setPhase(e.phase);
+        recordActivity(e.phase);
+      }
+      if (e.type === 'tool') {
+        const name = e.name ?? 'working';
+        progress.event('tool.started', { name });
+        recordActivity(`tool: ${name}`);
+      }
       if (e.type === 'subagent-start') {
         progress.log(`subagent: ${e.name} started (${e.count} active)`);
+        recordActivity(`subagent: ${e.name}`);
       }
       if (e.type === 'subagent-done') {
         progress.log(`subagent: ${e.name} ${e.state.toLowerCase()}`);
